@@ -1,10 +1,10 @@
 """Plot the polarization curves of the flow-through flow field case against RfbFoam's.
 
-The figure reads the finite volume sweeps that ``ftff_validation.py`` writes,
-in 2D and 3D, and the polarization curves of RfbFoam and COMSOL stored in
-RfbFoam's repository. The left panel shows the stored curves, the finest 2D
-section and each 3D mesh. The right panel shows each 2D mesh and COMSOL
-relative to RfbFoam.
+The figure reads the finite volume sweeps of the 3D cell that
+``ftff_validation.py`` writes, and the polarization curves of RfbFoam and
+COMSOL stored in RfbFoam's repository. The left panel shows the stored curves
+and each mesh. The right panel shows each mesh and COMSOL relative to
+RfbFoam.
 
 A sweep is drawn only if its overpotentials are those of RfbFoam's sweep;
 others, e.g. of a run with fewer voltages, are left out with a message.
@@ -33,7 +33,7 @@ def load_sweeps(
 
     Args:
         results: The folder of the sweeps.
-        prefix: The start of the file names, e.g. ``"ftff_section_2d_fv_fast"``,
+        prefix: The start of the file names, e.g. ``"ftff_cell_3d_fv_fast"``,
             followed by ``_h<size>.csv``.
         overpotentials: The overpotentials of the sweep, in V.
 
@@ -54,7 +54,6 @@ def load_sweeps(
 def plot(
     eta: np.ndarray,
     reference: dict[str, np.ndarray],
-    section: dict[float, np.ndarray],
     cell: dict[float, np.ndarray],
     formal_potential: float,
     title: str,
@@ -64,7 +63,6 @@ def plot(
     Args:
         eta: The applied overpotentials of the sweep, in V.
         reference: The stored curves of RfbFoam and COMSOL, in mA/cm^2.
-        section: The current densities of the 2D section, by mesh size.
         cell: The current densities of the 3D cell, by mesh size.
         formal_potential: The formal potential of the couple, in V.
         title: The title of the left panel.
@@ -75,19 +73,14 @@ def plot(
     width, height = matplotlib.rcParams["figure.figsize"]
     figure = Figure(figsize=(2 * width, height), layout="constrained")
     left, right = figure.subplots(1, 2)
-    # The meshes of a geometry in shades of one colormap, light for coarse and
-    # dark for fine, so that the convergence reads as a gradient
-    blues = matplotlib.colormaps["Blues"](np.linspace(0.4, 0.95, len(section)))
+    # The meshes in shades of one colormap, light for coarse and dark for
+    # fine, so that the convergence reads as a gradient
     purples = matplotlib.colormaps["Purples"](np.linspace(0.4, 0.95, len(cell)))
 
     # Left panel: the polarization curves
     # The stored curves of RfbFoam and COMSOL
     left.plot(eta, reference["RfbFoam"], "-o", color="C0", label="RfbFoam (stored)")
     left.plot(eta, reference["COMSOL"], "-s", color="C1", label="COMSOL (stored)")
-    # The 2D section: its finest mesh alone
-    if section:
-        finest = min(section)
-        left.plot(eta, section[finest], "-^", color="C2", label=f"2D section, {finest:g} mm")
     # The 3D cell: each mesh, dashed
     for (size, current), color in zip(cell.items(), purples, strict=True):
         left.plot(eta, current, "--D", color=color, label=f"3D cell, {size:g} mm")
@@ -103,10 +96,10 @@ def plot(
     rfbfoam = reference["RfbFoam"][shown]
     # RfbFoam itself is the zero line
     right.axhline(0.0, color="black", label="RfbFoam")
-    # The 2D section: each mesh
-    for (size, current), color in zip(section.items(), blues, strict=True):
+    # The 3D cell: each mesh
+    for (size, current), color in zip(cell.items(), purples, strict=True):
         difference = 100 * (current[shown] / rfbfoam - 1)
-        right.plot(eta[shown], difference, "-o", color=color, label=f"2D section, {size:g} mm")
+        right.plot(eta[shown], difference, "--D", color=color, label=f"3D cell, {size:g} mm")
     # COMSOL, in its colour of the left panel
     comsol = 100 * (reference["COMSOL"][shown] / rfbfoam - 1)
     right.plot(eta[shown], comsol, "-s", color="C1", label="COMSOL")
@@ -149,7 +142,6 @@ def main() -> None:
     figure = plot(
         eta,
         load_reference(args.rfbfoam),
-        load_sweeps(args.results, f"ftff_section_2d_fv_{args.flow}", eta),
         load_sweeps(args.results, f"ftff_cell_3d_fv_{args.flow}", eta),
         formal_potential,
         f"Polarization curves, inlet velocity {INLET_VELOCITY[args.flow]:g} m/s",

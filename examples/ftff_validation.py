@@ -8,7 +8,10 @@ side of the current collector. The materials are the parameter files
 
 The electrolyte enters through one slot, crosses the felt along its length
 and leaves through the other. The flow is solved first: creeping flow, then
-Brinkman flow in the felt and Navier-Stokes flow in the slots. The half-cell
+Brinkman flow in the felt and Navier-Stokes flow in the slots, with
+Brezzi-Douglas-Marini velocities, whose normal component is continuous. The
+inlet then carries the given flow rate, and the velocity is free of
+divergence. The half-cell
 is potentiostatic, with the solid at zero on the current collector and the
 electrolyte at -V on the membrane. At each applied voltage of the sweep, the
 voltage is ramped from the previous one, and the cell is stepped in time to
@@ -108,12 +111,16 @@ hybrid finite volumes, take the inlet as Dirichlet conditions."""
 
 MUMPS = {"mat_mumps_icntl_14": 200}
 """More working space for MUMPS's LU factorization than its estimate, in
-percent, which falls short for the Taylor-Hood flow and the half-cell on these
-meshes."""
+percent, which falls short for the half-cell on these meshes."""
 
-OUT_OF_CORE_MUMPS = {**MUMPS, "mat_mumps_icntl_22": 1}
-"""MUMPS with its factors on disk, in the directory ``MUMPS_OOC_TMPDIR``, for
-meshes whose factors of the flow outgrow the memory. The solution is the same."""
+FLOW_SOLVER = {"snes_rtol": 1e-8}
+"""Newton's method for the flow. Round-off stops its residual at a few 1e-10
+of the first, above sumfem's default relative tolerance."""
+
+OUT_OF_CORE_FLOW_SOLVER = {**FLOW_SOLVER, "mat_mumps_icntl_22": 1}
+"""Newton's method for the flow with MUMPS's factors on disk, in the directory
+``MUMPS_OOC_TMPDIR``, for meshes whose factors of the flow outgrow the memory.
+The solution is the same."""
 
 CELL_SOLVER = {
     "snes_linesearch_type": "bt",
@@ -151,7 +158,8 @@ def create_flow(
 
     RfbFoam keeps the convection in the felt too, but there it is about 1e-4 of
     the Darcy drag. The electrolyte enters the inlet against the axis of the
-    felt's thickness.
+    felt's thickness. The velocity is of the lowest-order Brezzi-Douglas-Marini
+    elements, and the pressure is piecewise constant.
 
     Args:
         electrolyte: The parameters of the electrolyte.
@@ -170,31 +178,38 @@ def create_flow(
     viscosity = density * to_si(fluid["kinematic_viscosity"], syu.m**2 / syu.second)
     length = FELT.length * si_factor(syu.millimeter)
     pressure_scale = viscosity * 3e-2 * length * inverse_permeability
+    velocity = syu.m / syu.second
     mu = symbolic.Parameter(
         "electrolyte.viscosity", domain, default=viscosity, unit=syu.pascal * syu.second
     )
     rho = symbolic.Parameter("electrolyte.density", domain, default=density, unit=syu.kg / syu.m**3)
-    inflow = [-inlet_velocity if i == thickness_axis else 0.0 for i in range(domain.gdim)]
-    # Taylor-Hood elements; first the creeping flow, which is linear, then the
-    # flow itself from it. The electrolyte enters the inlet with a given
-    # velocity, the other boundaries but the outlet are no-slip walls, and the
-    # outlet is free of traction
+    speed = symbolic.Parameter("inlet_speed", domain, default=inlet_velocity, unit=velocity)
     gdim = domain.gdim
-    velocity = syu.m / syu.second
-    u = symbolic.Field("u", domain, ("Lagrange", 2, (gdim,)), unit=velocity, scale=inlet_velocity)
-    p = symbolic.Field("p", domain, ("Lagrange", 1), unit=syu.pascal, scale=pressure_scale)
+    inflow = -speed * ufl.unit_vector(thickness_axis, gdim)
+    # First the creeping flow, which is linear, then the flow itself from it.
+    # The electrolyte enters the inlet with a given velocity, the other
+    # boundaries but the outlet are no-slip walls, and the outlet is free of
+    # traction. The Dirichlet conditions fix the normal component, and the
+    # facet terms impose the tangential one
+    u = symbolic.Field("u", domain, ("BDM", 1), unit=velocity, scale=inlet_velocity)
+    p = symbolic.Field("p", domain, ("DG", 0), unit=syu.pascal, scale=pressure_scale)
     porosity, permeability, channels = felt.porosity, felt.permeability, meshes.CHANNELS
+    walls = ("Walls", "CurrentCollector", "Membrane")
     creeping = CreepingChannelFeltFlow(
         "creeping_flow", u, p, porosity, permeability, mu, felt.markers, channels
     )
     flow = ChannelFeltFlow("flow", u, p, porosity, permeability, mu, rho, felt.markers, channels)
+    # The two flows have the same stress, so they share its facet terms
+    facets = creeping.create_hdiv_facets(
+        "flow_facets", 10.0, {"Inlet": inflow, walls: ufl.zero(gdim)}
+    )
     systems = [
-        symbolic.build_system(model, check_units=True, factorize_equations=True)
+        symbolic.build_system(model + facets, check_units=True, factorize_equations=True)
         for model in (creeping, flow)
     ]
     bcs = [
-        symbolic.DirichletBC(u, "Inlet", ufl.as_vector(inflow)),
-        symbolic.DirichletBC(u, ("Walls", "CurrentCollector", "Membrane"), 0.0),
+        symbolic.DirichletBC(u, "Inlet", inflow),
+        symbolic.DirichletBC(u, walls, 0.0),
     ]
     return u, mu, rho, systems, bcs
 
@@ -414,7 +429,7 @@ def main() -> None:
         discrete.DomainMaps({domain: marked}),
         max_quadrature_degree=4,
     )
-    flow_solver = OUT_OF_CORE_MUMPS if args.out_of_core_flow else MUMPS
+    flow_solver = OUT_OF_CORE_FLOW_SOLVER if args.out_of_core_flow else FLOW_SOLVER
     for system in flow_systems:
         solvers.Solver(disc[system], flow_bcs, petsc_options=flow_solver).solve()
     cell.initialize(disc)
