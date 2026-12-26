@@ -62,7 +62,7 @@ from rfbnics.cells import (
     RedoxHalfCell,
 )
 from rfbnics.materials import PorousElectrode, RedoxCouple
-from rfbnics.models import ChannelFeltFlow, ChannelFeltFlowFacets, CreepingChannelFeltFlow
+from rfbnics.models import ChannelFeltFlow, CreepingChannelFeltFlow
 from rfbnics.operation import potentiostatic
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -185,7 +185,7 @@ def create_flow(
     rho = symbolic.Parameter("electrolyte.density", domain, default=density, unit=syu.kg / syu.m**3)
     speed = symbolic.Parameter("inlet_speed", domain, default=inlet_velocity, unit=velocity)
     gdim = domain.gdim
-    inflow = ufl.as_vector([-speed if i == thickness_axis else 0.0 for i in range(gdim)])
+    inflow = -speed * ufl.unit_vector(thickness_axis, gdim)
     # First the creeping flow, which is linear, then the flow itself from it.
     # The electrolyte enters the inlet with a given velocity, the other
     # boundaries but the outlet are no-slip walls, and the outlet is free of
@@ -195,21 +195,14 @@ def create_flow(
     p = symbolic.Field("p", domain, ("DG", 0), unit=syu.pascal, scale=pressure_scale)
     porosity, permeability, channels = felt.porosity, felt.permeability, meshes.CHANNELS
     walls = ("Walls", "CurrentCollector", "Membrane")
-    facets = ChannelFeltFlowFacets(
-        "flow_facets",
-        u,
-        p,
-        porosity,
-        mu,
-        felt.markers,
-        channels,
-        penalty=10.0,
-        boundary_velocities={"Inlet": inflow, **dict.fromkeys(walls, ufl.zero(gdim))},
-    )
     creeping = CreepingChannelFeltFlow(
         "creeping_flow", u, p, porosity, permeability, mu, felt.markers, channels
     )
     flow = ChannelFeltFlow("flow", u, p, porosity, permeability, mu, rho, felt.markers, channels)
+    # The two flows have the same stress, so they share its facet terms
+    facets = creeping.create_hdiv_facets(
+        "flow_facets", 10.0, {"Inlet": inflow, walls: ufl.zero(gdim)}
+    )
     systems = [
         symbolic.build_system(model + facets, check_units=True, factorize_equations=True)
         for model in (creeping, flow)

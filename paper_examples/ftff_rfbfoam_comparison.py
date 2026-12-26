@@ -238,12 +238,21 @@ whether Newton's method condenses its least-squares gradients."""
 # ## The flow
 #
 # The flow is steady and independent of the half-cell, so we solve it first:
-# the creeping flow, which is linear, then the full flow from it. Taylor-Hood
-# elements discretize the velocity and the pressure. The electrolyte enters
-# the inlet against the axis of the felt's thickness, the other boundaries but
-# the outlet are no-slip walls, and the outlet is free of traction. The
-# pressure scale is the drop of Darcy's law along the felt at the mean speed
-# across the felt's section:
+# the creeping flow, which is linear, then the full flow from it. The
+# electrolyte enters the inlet against the axis of the felt's thickness, the
+# other boundaries but the outlet are no-slip walls, and the outlet is free of
+# traction.
+#
+# Brezzi-Douglas-Marini elements of the lowest order discretize the velocity,
+# and piecewise constant functions the pressure, as in
+# [Divergence-free flow in H(div)](https://scientificcomputing.github.io/sumfem/main/docs/tutorials/15_hdiv_flow.html).
+# The Dirichlet conditions then impose the flow rate through the inlet exactly,
+# and no flow through the walls. The velocity is free of divergence in every
+# cell, so the advection of the concentrations neither creates nor removes
+# ions. The facet terms of the velocity take the stress of each region, with
+# the viscosity $\mu / \varepsilon$ in the felt and $\mu$ in the slots. The pressure
+# scale is the drop of Darcy's law along the felt at the mean speed across the
+# felt's section:
 
 
 def create_flow(
@@ -269,29 +278,31 @@ def create_flow(
     section_speed = INLET_VELOCITY * SLOT_AREA / (FELT.width * FELT.thickness)
     length = FELT.length * si_factor(syu.millimeter)
     pressure_scale = viscosity * section_speed * length * inverse_permeability
+    velocity = syu.m / syu.second
     mu = symbolic.Parameter(
         "electrolyte.viscosity", domain, default=viscosity, unit=syu.pascal * syu.second
     )
     rho = symbolic.Parameter("electrolyte.density", domain, default=density, unit=syu.kg / syu.m**3)
+    speed = symbolic.Parameter("inlet_speed", domain, default=INLET_VELOCITY, unit=velocity)
     gdim = domain.gdim
-    u = symbolic.Field(
-        "u", domain, ("Lagrange", 2, (gdim,)), unit=syu.m / syu.second, scale=INLET_VELOCITY
-    )
-    p = symbolic.Field("p", domain, ("Lagrange", 1), unit=syu.pascal, scale=pressure_scale)
+    u = symbolic.Field("u", domain, ("BDM", 1), unit=velocity, scale=INLET_VELOCITY)
+    p = symbolic.Field("p", domain, ("DG", 0), unit=syu.pascal, scale=pressure_scale)
     porosity, permeability, channels = felt.porosity, felt.permeability, meshes.CHANNELS
+    inflow = -speed * ufl.unit_vector(gdim - 1, gdim)
+    walls = ("Walls", "CurrentCollector", "Membrane")
     creeping = CreepingChannelFeltFlow(
         "creeping_flow", u, p, porosity, permeability, mu, felt.markers, channels
     )
     flow = ChannelFeltFlow("flow", u, p, porosity, permeability, mu, rho, felt.markers, channels)
+    # The two flows have the same stress, so they share its facet terms
+    facets = creeping.create_hdiv_facets(
+        "flow_facets", 10.0, {"Inlet": inflow, walls: ufl.zero(gdim)}
+    )
     systems = [
-        symbolic.build_system(model, check_units=True, factorize_equations=True)
+        symbolic.build_system(model + facets, check_units=True, factorize_equations=True)
         for model in (creeping, flow)
     ]
-    inflow = ufl.as_vector([0.0] * (gdim - 1) + [-INLET_VELOCITY])
-    bcs = [
-        symbolic.DirichletBC(u, "Inlet", inflow),
-        symbolic.DirichletBC(u, ("Walls", "CurrentCollector", "Membrane"), 0.0),
-    ]
+    bcs = [symbolic.DirichletBC(u, "Inlet", inflow), symbolic.DirichletBC(u, walls, 0.0)]
     return u, p, mu, rho, systems, bcs
 
 
@@ -381,7 +392,10 @@ def create_half_cell(
 # Newton's method for the half-cell reuses the LU factorization of each time
 # step's first iteration as the preconditioner of GMRES. With the gradients
 # condensed, MUMPS factorizes the Schur complement of the other unknowns, in
-# the field split `rest`:
+# the field split `rest`. The full flow starts from the creeping flow, so its
+# first residual is small, and round-off stops its residual above sumfem's
+# default relative tolerance. Newton's method for the flow therefore stops
+# when its step is small relative to the solution:
 
 # +
 CELL_LU = {
@@ -398,7 +412,8 @@ CONDENSED_CELL_LU = {
     **{k: v for k, v in CELL_LU.items() if not k.startswith("mat_mumps")},
     "fieldsplit_rest_mat_mumps_icntl_14": 200,
 }
-FLOW_LU = {"mat_mumps_icntl_14": 200}
+FLOW_STEP_TOLERANCE = {"snes_stol": 1e-10}
+FLOW_LU = {**FLOW_STEP_TOLERANCE, "mat_mumps_icntl_14": 200}
 # -
 
 # The iterative solver of the half-cell splits its unknowns into two groups:
@@ -453,6 +468,7 @@ CELL_ITERATIVE = {
 # Walker, which solves accurately only close to the solution:
 
 FLOW_ITERATIVE = {
+    **FLOW_STEP_TOLERANCE,
     "snes_ksp_ew": True,
     "ksp_type": "fgmres",
     "ksp_gmres_restart": 300,

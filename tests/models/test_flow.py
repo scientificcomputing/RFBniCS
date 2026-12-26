@@ -11,7 +11,7 @@ import ufl
 from sumfem import discrete, solvers, symbolic
 
 from rfbnics import meshes
-from rfbnics.models import ChannelFeltFlowFacets, CreepingChannelFeltFlow
+from rfbnics.models import CreepingChannelFeltFlow
 
 
 def test_velocity_in_hdiv_carries_the_inlet_flow_rate():
@@ -44,18 +44,9 @@ def test_velocity_in_hdiv_carries_the_inlet_flow_rate():
     p = symbolic.Field("p", domain, ("DG", 0), unit=syu.pascal, scale=1e3)
     flow = CreepingChannelFeltFlow(
         "flow", u, p, porosity, permeability, mu, ("Electrode",), meshes.CHANNELS
-    ) + ChannelFeltFlowFacets(
-        "facets",
-        u,
-        p,
-        porosity,
-        mu,
-        ("Electrode",),
-        meshes.CHANNELS,
-        penalty=10.0,
-        boundary_velocities={"Inlet": inflow, **dict.fromkeys(walls, ufl.zero(2))},
     )
-    system = symbolic.build_system(flow, check_units=True)
+    facets = flow.create_hdiv_facets("facets", 10.0, {"Inlet": inflow, walls: ufl.zero(2)})
+    system = symbolic.build_system(flow + facets, check_units=True)
     bcs = [symbolic.DirichletBC(u, "Inlet", inflow), symbolic.DirichletBC(u, walls, 0.0)]
     disc = discrete.discretize([system, *bcs], discrete.DomainMaps({domain: marked}))
     solvers.Solver(disc[system], bcs).solve()
