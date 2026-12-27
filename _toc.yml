@@ -19,6 +19,7 @@ parts:
       - file: "paper_examples/ucc_limit_approach.py"
       - file: "paper_examples/ese_limit_approach.py"
       - file: "paper_examples/ese_pybamm_comparison.py"
+      - file: "paper_examples/ftff_full_model.py"
   - caption: "Python API"
     chapters:
       - file: "docs/api"
