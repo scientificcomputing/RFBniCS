@@ -28,6 +28,8 @@
 # - Describe an electrolyte ion by ion, with one ion given by electroneutrality
 # - Scale the diffusivities of the supporting ions to a given conductivity
 # - Solve the steady state by Newton's method with continuation in the voltage
+# - Choose a direct solver or a field split by PETSc options alone
+# - Step the same half-cell in time to its steady state
 #
 # ```{note}
 # Run the notebook in serial on the mesh of `SIZES`. For the finer mesh of
@@ -54,6 +56,7 @@
 # We import the relevant packages:
 
 # + tags=["hide-input"]
+import enum
 import functools
 import importlib.util
 import math
@@ -83,6 +86,7 @@ from sumfem.symbolic.si import CONCENTRATION, DIFFUSIVITY, to_si
 from rfbnics import meshes, parameters
 from rfbnics.cells import FiniteVolumeHalfCell
 from rfbnics.materials import PorousElectrode, RedoxCouple
+from rfbnics.operation import potentiostatic
 
 # -
 
@@ -297,92 +301,110 @@ def create_half_cell(
     )
 
 
-# ## The steady state
+# ## The solvers
 #
-# We set the time derivatives to zero and step the applied voltage towards
-# each voltage of the sweep. A failed Newton solve restores the previous
-# solution and halves the step:
+# Newton's method solves the coupled system with LU. A multiplicative field
+# split instead solves one split at a time, block Gauss-Seidel, see sumfem's
+# tutorial
+# [Segregated solves](https://scientificcomputing.github.io/sumfem/main/docs/tutorials/14_segregated_solves.html).
+# With one pass per Newton step, the iteration is segregated, as in RfbFoam.
+# With GMRES, the pass preconditions Newton's linear systems.
+# `SOLVER` picks the solver of the sweep:
+
 
 # +
-INCREMENT = 0.05
-"""The largest step of the applied voltage, in V."""
+class SolverKind(enum.Enum):
+    """The solvers of the half-cell."""
 
-SMALLEST_INCREMENT = 1e-4
-"""The step of the applied voltage below which the continuation gives up, in V."""
+    DIRECT = enum.auto()
+    """Newton's method with LU."""
+
+    SEGREGATED = enum.auto()
+    """Newton's method with one pass of block Gauss-Seidel per step."""
+
+    PRECONDITIONED = enum.auto()
+    """Newton's method with GMRES, preconditioned by block Gauss-Seidel."""
 
 
-def solve_steady_state(
-    solver: solvers.Solver,
-    disc: discrete.Discretization,
-    cell: FiniteVolumeHalfCell,
-    unknowns: list[symbolic.Field],
-    start: float,
-    target: float,
-) -> int:
-    """Step the applied voltage from start to target, solving at each step.
+SOLVER = SolverKind.DIRECT
+"""The solver of the steady state."""
 
-    The last step solves at the target, also if it is the start.
+MAX_PASSES = 200
+"""The most passes of block Gauss-Seidel per voltage step."""
+
+
+def create_splits(cell: FiniteVolumeHalfCell) -> dict[str, list[symbolic.Field]]:
+    """Group the unknowns of the half-cell into the splits of the field split.
 
     Args:
-        solver: Newton's method for the steady system.
-        disc: The discretization, which holds the solution.
         cell: The half-cell.
-        unknowns: The unknowns of the steady system, which a failed step
-            restores.
-        start: The applied voltage of the current solution, in V.
-        target: The applied voltage to reach, in V.
 
     Returns:
-        The Newton iterations of all steps.
-
-    Raises:
-        RuntimeError: If the increment falls below ``SMALLEST_INCREMENT``.
+        The unknowns of each split, by name: each ion's concentration with its
+        gradient, then the solid and the electrolyte potential.
     """
-    functions = [disc.function(f) for f in unknowns]
-    increment, iterations, voltage = INCREMENT, 0, start
-    while True:
-        distance = target - voltage
-        step = (
-            target if abs(distance) <= increment else voltage + math.copysign(increment, distance)
-        )
-        saved = [owned(f).copy() for f in functions]
-        disc.set({cell.applied_voltage: step})
-        try:
-            solver.solve()
-        except RuntimeError:
-            for f, values in zip(functions, saved, strict=True):
-                owned(f)[:] = values
-                f.x.scatter_forward()
-            increment /= 2
-            if increment < SMALLEST_INCREMENT:
-                raise RuntimeError(f"No convergence towards {target} V.") from None
-            continue
-        iterations += solver.iterations
-        if step == target:
-            return iterations
-        voltage = step
-        increment = min(2 * increment, INCREMENT)
+    c, gradients = cell.concentrations, cell.gradients
+    splits = {ion: [c[ion], gradients[ion]] for ion in c}
+    return {**splits, "phi_s": [cell.phi_s], "phi_l": [cell.phi_l]}
+
+
+def create_petsc_options(solver: SolverKind, splits: dict[str, list[symbolic.Field]]) -> dict:
+    """Create the PETSc options of a solver of the half-cell.
+
+    Args:
+        solver: The solver.
+        splits: The splits of the field split, see :func:`create_splits`.
+
+    Returns:
+        The PETSc options.
+    """
+    if solver is SolverKind.DIRECT:
+        return ftff.CELL_SOLVER
+    lu = {"ksp_type": "preonly", "pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}
+    gauss_seidel = {
+        "pc_type": "fieldsplit",
+        "pc_fieldsplit_type": "multiplicative",
+        **{
+            f"fieldsplit_{name}_{key}": value
+            for name in splits
+            for key, value in {**lu, **ftff.MUMPS}.items()
+        },
+    }
+    if solver is SolverKind.SEGREGATED:
+        return {
+            "snes_linesearch_type": "basic",
+            "snes_max_it": MAX_PASSES,
+            "ksp_type": "preonly",
+            **gauss_seidel,
+        }
+    newton = {k: v for k, v in ftff.CELL_SOLVER.items() if k not in ftff.MUMPS}
+    return {**newton, **gauss_seidel}
 
 
 # -
 
-# ## The sweep
+# ## The problem
 #
-# On each mesh, we solve the flow, then sweep the voltage with each model:
+# On each mesh, we solve the flow, and discretize the half-cell twice: its
+# steady state, with the time derivatives set to zero, and the half-cell
+# itself, which keeps them. Both share the unknowns:
+
+# +
+Problem = tuple[FiniteVolumeHalfCell, symbolic.System, list, discrete.Discretization]
+"""The half-cell, its steady system, its potential conditions and the
+discretization."""
 
 
-def run_sweep(size: float, model: str) -> pd.DataFrame:
-    """Solve the flow and the sweep of one model on one mesh.
+def create_problem(size: float, model: str) -> Problem:
+    """Solve the flow and discretize the half-cell of one model on one mesh.
 
     Args:
         size: The cell size, in mm.
         model: ``"supported"`` or ``"full"``.
 
     Returns:
-        The current density in mA/cm^2, the Newton iterations and the runtime
-        in s at each applied voltage, the slowest process's.
+        The problem.
     """
-    comm = MPI.COMM_WORLD
     felt = ftff.FELT
     marked, domain = meshes.create_mesh(
         functools.partial(meshes.create_ftff_cell, felt=felt),
@@ -416,17 +438,109 @@ def run_sweep(size: float, model: str) -> pd.DataFrame:
     )
     conditions = cell.potential_conditions()
     disc = discrete.discretize(
-        [*flow_systems, *flow_bcs, steady, *conditions],
+        [*flow_systems, *flow_bcs, steady, cell.model, *conditions],
         discrete.DomainMaps({domain: marked}),
         max_quadrature_degree=4,
     )
     for system in flow_systems:
         solvers.Solver(disc[system], flow_bcs, petsc_options=ftff.FLOW_SOLVER).solve()
-    cell.initialize(disc)
-    solver = solvers.Solver(disc[steady], conditions, petsc_options=ftff.CELL_SOLVER)
-    if comm.rank == 0:
+    if MPI.COMM_WORLD.rank == 0:
         cells = marked.mesh.topology.index_map(3).size_global
         print(f"{model}, h = {size} mm: {cells} cells", flush=True)
+    return cell, steady, conditions, disc
+
+
+problems = {
+    (size, model): create_problem(size, model) for size in SIZES for model in ("supported", "full")
+}
+# -
+
+# ## The steady state
+#
+# We step the applied voltage towards each voltage of the sweep. A failed solve
+# restores the previous solution and halves the step:
+
+# +
+INCREMENT = 0.05
+"""The largest step of the applied voltage, in V."""
+
+SMALLEST_INCREMENT = 1e-4
+"""The step of the applied voltage below which the continuation gives up, in V."""
+
+
+def solve_steady_state(
+    solver: solvers.Solver,
+    disc: discrete.Discretization,
+    cell: FiniteVolumeHalfCell,
+    unknowns: list[symbolic.Field],
+    start: float,
+    target: float,
+) -> int:
+    """Step the applied voltage from start to target, solving at each step.
+
+    The last step solves at the target, also if it is the start.
+
+    Args:
+        solver: The solver of the steady system.
+        disc: The discretization, which holds the solution.
+        cell: The half-cell.
+        unknowns: The unknowns of the steady system, which a failed step
+            restores.
+        start: The applied voltage of the current solution, in V.
+        target: The applied voltage to reach, in V.
+
+    Returns:
+        The iterations of all steps.
+
+    Raises:
+        RuntimeError: If the increment falls below ``SMALLEST_INCREMENT``.
+    """
+    functions = [disc.function(f) for f in unknowns]
+    increment, iterations, voltage = INCREMENT, 0, start
+    while True:
+        distance = target - voltage
+        step = (
+            target if abs(distance) <= increment else voltage + math.copysign(increment, distance)
+        )
+        saved = [owned(f).copy() for f in functions]
+        disc.set({cell.applied_voltage: step})
+        try:
+            solver.solve()
+        except RuntimeError:
+            for f, values in zip(functions, saved, strict=True):
+                owned(f)[:] = values
+                f.x.scatter_forward()
+            increment /= 2
+            if increment < SMALLEST_INCREMENT:
+                raise RuntimeError(f"No convergence towards {target} V.") from None
+            continue
+        iterations += solver.iterations
+        if step == target:
+            return iterations
+        voltage = step
+        increment = min(2 * increment, INCREMENT)
+
+
+def run_sweep(problem: Problem) -> pd.DataFrame:
+    """Sweep the applied voltage from the initial state with ``SOLVER``.
+
+    Args:
+        problem: The problem, see :func:`create_problem`.
+
+    Returns:
+        The current density in mA/cm^2, the iterations and the runtime in s
+        at each applied voltage, the slowest process's.
+    """
+    cell, steady, conditions, disc = problem
+    comm = MPI.COMM_WORLD
+    splits = create_splits(cell)
+    solver = solvers.Solver(
+        disc[steady],
+        conditions,
+        petsc_options=create_petsc_options(SOLVER, splits),
+        field_splits=None if SOLVER is SolverKind.DIRECT else splits,
+    )
+    cell.initialize(disc)
     rows, voltage = [], ftff.VOLTAGES[0]
     for target in ftff.VOLTAGES:
         tick = time.perf_counter()
@@ -437,17 +551,17 @@ def run_sweep(size: float, model: str) -> pd.DataFrame:
         if comm.rank == 0:
             print(
                 f"  V = {target:.2f} V: i = {rows[-1][1]:9.3f} mA/cm^2, "
-                f"{iterations} Newton iterations, {seconds:.1f} s",
+                f"{iterations} iterations, {seconds:.1f} s",
                 flush=True,
             )
     return pd.DataFrame(rows, columns=["V", "i", "iterations", "seconds"]).set_index("V")
 
 
-# We run both models on each mesh:
+# -
 
-sweeps = {
-    (size, model): run_sweep(size, model) for size in SIZES for model in ("supported", "full")
-}
+# We sweep both models on each mesh:
+
+sweeps = {key: run_sweep(problem) for key, problem in problems.items()}
 
 # ## The polarization curves
 #
@@ -503,11 +617,118 @@ if MPI.COMM_WORLD.rank == 0:
     plt.show()
 # -
 
+# ## The transient
+#
+# The half-cell keeps its time derivatives, e.g. to charge, rest and discharge.
+# From the initial state, we step the voltage to `TRANSIENT_VOLTAGE` and step
+# in time until the cell is steady, with the backward Euler scheme and
+# `SolverKind.PRECONDITIONED`. The time steps grow from short ones, as the
+# layer at the membrane, {eq}`redox-half-cell-membrane-balance`, is thin when
+# the current sets in:
+
+# +
+TRANSIENT_VOLTAGE = 1.0
+"""The applied voltage after the step, in V."""
+
+FIRST_STEP, STEP_GROWTH, LARGEST_STEP, MAX_STEPS = 1e-3, 1.5, 10.0, 200
+"""The time steps: the first, in s, the factor by which each grows, the
+largest, in s, and the most steps to take."""
+
+
+def run_transient(problem: Problem, model: str) -> pd.DataFrame:
+    """Step the half-cell in time after a step of the applied voltage.
+
+    Args:
+        problem: The problem, see :func:`create_problem`.
+        model: ``"supported"`` or ``"full"``.
+
+    Returns:
+        The current density in mA/cm^2 after each time step, by time in s.
+    """
+    cell, _, conditions, disc = problem
+    splits = create_splits(cell)
+    cell.initialize(disc)
+    clock = symbolic.Clock(cell.phi_l.domain, dt=FIRST_STEP)
+    simulation = solvers.Simulation(
+        disc,
+        cell.model,
+        conditions,
+        clock=clock,
+        scheme=solvers.BDF(1),
+        petsc_options=create_petsc_options(SolverKind.PRECONDITIONED, splits),
+        check_units=True,
+        factorize_equations=True,
+        time_scale=1e3,
+        field_splits=splits,
+    )
+    disc.set({cell.applied_voltage: TRANSIENT_VOLTAGE})
+    # The criterion compares the concentrations to the largest at the inlet,
+    # and stops a run whose concentrations leave a wide range of it
+    inlet = max(to_si(c, CONCENTRATION) for c in data[model]["composition"].values())
+    state = potentiostatic.SteadyState(disc, cell, inlet, (-0.05 * inlet, 4.0 * inlet))
+    history = []
+
+    def settled(t: float, step: int) -> bool:
+        """Record the current density and check for the steady state.
+
+        Args:
+            t: The time, in s.
+            step: The step number.
+
+        Returns:
+            Whether the cell is steady.
+        """
+        done = state(t, step)
+        history.append((t, state.current_density / 10.0))
+        return done
+
+    simulation.run_until(
+        settled,
+        (min(FIRST_STEP * STEP_GROWTH**k, LARGEST_STEP) for k in range(MAX_STEPS)),
+    )
+    return pd.DataFrame(history, columns=["t", "i"]).set_index("t")
+
+
+# -
+
+# We step both models on the finest mesh:
+
+# +
+size = SIZES[-1]
+transients = {model: run_transient(problems[size, model], model) for model in ("supported", "full")}
+if MPI.COMM_WORLD.rank == 0:
+    figure, axes = plt.subplots(figsize=(5.0, 3.6), layout="constrained")
+    for (model, history), marker in zip(transients.items(), "os", strict=True):
+        steady_current = sweeps[size, model].loc[TRANSIENT_VOLTAGE, "i"]
+        line = axes.semilogx(
+            history.index,
+            history["i"],
+            marker + "-",
+            fillstyle="none",
+            markersize=3,
+            label=model.capitalize(),
+        )[0]
+        axes.axhline(steady_current, color=line.get_color(), linestyle=":")
+        history.to_csv(results / f"ftff_full_model_transient_{model}_h{size:g}.csv")
+    axes.set_xlabel("Time (s)")
+    axes.set_ylabel(r"Current density (mA/cm$^2$)")
+    axes.grid(True)
+    axes.legend()
+    figure.savefig(results / "ftff_full_model_transient.pdf")
+    plt.show()
+# -
+
 # ## Discussion
 #
-# The two curves overlap. With the conductivity matched at the inlet, an
-# excess of supporting electrolyte is accurate for this case. The full model
-# needs as many Newton iterations, each costlier by its extra ion.
+# The two models agree where transport through the felt limits the current,
+# at high overpotentials. Near equilibrium, the full model gives the larger
+# current. The difference comes from the membrane: in the full model, the
+# ions that do not cross it form a layer there, which the supported model
+# lacks, see {eq}`redox-half-cell-membrane-balance` and
+# {eq}`redox-half-cell-membrane-supported`. The difference shrinks as the mesh
+# resolves this layer. The full model needs as many Newton iterations, each
+# costlier by its extra ion. After the step of the voltage, both models settle
+# at the currents of their sweeps.
 #
 # ## References
 #
