@@ -121,7 +121,7 @@ class HalfCell(abc.ABC):
       which adds the reaction to :eq:`redox-half-cell`;
     - for a galvanostatic cell with collector and membrane markers,
       ``"<name>_collector_current"`` and ``"<name>_membrane_current"``: the
-      first two conditions of :eq:`redox-half-cell-boundary`,
+      conditions :eq:`redox-half-cell-boundary`,
       :class:`~sumfem.models.BoundaryFlux`;
     - for a galvanostatic cell of two or three dimensions with membrane
       markers, unless ``gauge`` is ``False``, ``"<name>_gauge"``:
@@ -195,8 +195,8 @@ class HalfCell(abc.ABC):
             full cell.
         outlet: Facet markers of an outlet. Empty for none.
         proton_flux: The protons, e.g. ``"H"``, a transported ion that carries
-            the membrane current through the membrane, the third condition of
-            :eq:`redox-half-cell-boundary`, or ``None`` for none. Galvanostatic
+            the membrane current through the membrane, the second condition of
+            :eq:`redox-half-cell-closed`, or ``None`` for none. Galvanostatic
             cells only.
         current: The current density :math:`j` of a galvanostatic cell, in
             A/m^2 or with units, the default of the parameter

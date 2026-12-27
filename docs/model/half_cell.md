@@ -213,13 +213,14 @@ et al. {footcite}`Shah2008`:
 \end{aligned}
 ```
 
-## The current enters at the collector and leaves at the membrane
+## The boundary conditions of the half-cell
+
+### The current enters at the collector and leaves at the membrane
 
 By default, the half-cell is galvanostatic, with the current density $j$ of the
 battery through the membrane, in A/m², positive on discharge. We write $s = 1$
 for the negative half-cell and $s = -1$ for the positive one: on discharge, the
-first oxidizes its couple and the second reduces it. A reservoir feeds the
-inlet with the concentrations $c_k^\text{in}$. With the outward normal
+first oxidizes its couple and the second reduces it. With the outward normal
 $\mathbf{n}$, the current enters the solid at the current collector and leaves
 the electrolyte at the membrane:
 
@@ -230,9 +231,34 @@ the electrolyte at the membrane:
   \sigma_{\text{eff}} \nabla \phi_s \cdot \mathbf{n} &= s j r
     && \text{at the current collector}, \\
   \mathbf{i}_l \cdot \mathbf{n} &= s j
-    && \text{at the membrane}, \\
-  \mathbf{N}_\text{H} \cdot \mathbf{n} &= \frac{s j}{z_\text{H} F}
-    && \text{at the membrane, with a proton flux}, \\
+    && \text{at the membrane}.
+\end{aligned}
+```
+
+The {py:meth}`ratio <rfbnics.cells.HalfCell.balance_currents>` $r$ of the
+membrane area to the collector area makes the total currents equal. No current
+crosses the rest of the boundary of the solid or of the electrolyte:
+
+```{math}
+:label: redox-half-cell-insulation
+
+\begin{aligned}
+  \sigma_{\text{eff}} \nabla \phi_s \cdot \mathbf{n} &= 0
+    && \text{elsewhere on the boundary of the solid}, \\
+  \mathbf{i}_l \cdot \mathbf{n} &= 0
+    && \text{elsewhere on the boundary of the electrolyte}.
+\end{aligned}
+```
+
+### The ions enter at the inlet and leave at the outlet
+
+A reservoir feeds the inlet with the concentrations $c_k^\text{in}$, and the
+flow carries the ions out of an outlet without diffusion:
+
+```{math}
+:label: redox-half-cell-inlet-outlet
+
+\begin{aligned}
   c_k &= c_k^\text{in}
     && \text{at the inlet}, \\
   (\mathbf{N}_k - \mathbf{u} c_k) \cdot \mathbf{n} &= 0
@@ -240,16 +266,82 @@ the electrolyte at the membrane:
 \end{aligned}
 ```
 
-The {py:meth}`ratio <rfbnics.cells.HalfCell.balance_currents>` $r$ of the
-membrane area to the collector area makes the total currents equal. Other
-boundaries carry no flux. The
-{py:class}`continuous half-cell <rfbnics.cells.RedoxHalfCell>` holds the inlet
-concentrations strongly; the
+The {py:class}`continuous half-cell <rfbnics.cells.RedoxHalfCell>` holds the
+inlet concentrations strongly. The
 {py:class}`discontinuous half-cells <rfbnics.cells.DiscontinuousHalfCell>`
-enter them through the fluxes of the inlet facets.
+impose them through the fluxes of the inlet facets.
 
-These conditions determine the potentials up to a common constant. In two and
-three dimensions, the mean of $\phi_l$ over the membrane $\Gamma_m$ fixes it:
+The flow does not cross the current collector, the walls and the membrane,
+$\mathbf{u} \cdot \mathbf{n} = 0$. No ion crosses them either, except the
+protons of a proton flux, which carry the current of the membrane:
+
+```{math}
+:label: redox-half-cell-closed
+
+\begin{aligned}
+  \mathbf{N}_k \cdot \mathbf{n} &= 0
+    && \text{at the collector, the walls and the membrane}, \\
+  \mathbf{N}_\text{H} \cdot \mathbf{n} &= \frac{s j}{z_\text{H} F}
+    && \text{at the membrane, with a proton flux}.
+\end{aligned}
+```
+
+At the collector and the walls, the electrolyte carries no current. We take
+the potential $\phi_l$ to have no normal derivative there. The zero flux
+{eq}`nernst-planck-flux` of an ion is then a zero normal derivative of its
+concentration.
+
+### At the membrane, diffusion balances migration
+
+Because the electrolyte carries the current $s j$ through the membrane, the
+potential $\phi_l$ has a normal derivative there. The zero flux of an ion
+then balances its diffusion against its migration:
+
+```{math}
+:label: redox-half-cell-membrane-balance
+
+\begin{aligned}
+  \nabla c_k \cdot \mathbf{n} &= -\frac{z_k F}{R T} c_k \nabla \phi_l \cdot \mathbf{n}
+    && \text{at the membrane}.
+\end{aligned}
+```
+
+The ions that do not cross the membrane therefore accumulate or deplete in a
+layer next to it. When a current sets in, this layer is thin, and the first
+time steps have to resolve it.
+
+In an {ref}`excess of supporting electrolyte <electrolyte-supported>`, the ions
+of the couple do not migrate, {eq}`supported-flux`. Their balance
+{eq}`redox-half-cell-membrane-balance` then becomes a zero normal derivative:
+
+```{math}
+:label: redox-half-cell-membrane-supported
+
+\begin{aligned}
+  \nabla c_k \cdot \mathbf{n} &= 0
+    && \text{at the membrane}.
+\end{aligned}
+```
+
+Because the supporting ions have no balances, the model imposes no condition
+on them. They carry the current of the membrane, {eq}`redox-half-cell-boundary`,
+through Ohm's law {eq}`supported-current`. The supported model therefore has
+no layer at the membrane, and its concentrations there differ from those of
+the full model.
+
+The {py:class}`finite volume half-cell <rfbnics.cells.FiniteVolumeHalfCell>`
+fits a gradient to each concentration by least squares. On the boundary, the
+fit takes the normal derivatives of these conditions: zero at the collector,
+the walls and an outlet, and {eq}`redox-half-cell-membrane-balance` at the
+membrane. A cell at the membrane may have all its neighbours along the
+membrane. The fit then finds the normal component of the cell's gradient only
+from the condition at the membrane.
+
+### A gauge or an applied voltage fixes the potentials
+
+The conditions of a galvanostatic half-cell determine the potentials up to a
+common constant. In two and three dimensions, the mean of $\phi_l$ over the
+membrane $\Gamma_m$ fixes this constant:
 
 ```{math}
 :label: redox-half-cell-gauge
@@ -276,8 +368,9 @@ and the electrolyte is held at the membrane:
 \end{aligned}
 ```
 
-The {py:meth}`current <rfbnics.cells.HalfCell.current_density>` then follows
-from the solution.
+These conditions replace {eq}`redox-half-cell-boundary` and the gauge. The
+{py:meth}`current <rfbnics.cells.HalfCell.current_density>` then follows from
+the solution.
 
 ## References
 
