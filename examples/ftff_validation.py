@@ -7,12 +7,11 @@ side of the current collector. The materials are the parameter files
 ``electrolytes/iron_supported``, ``electrodes/ftff_felt`` and ``couples/iron``.
 
 The electrolyte enters through one slot, crosses the felt along its length
-and leaves through the other. The flow is solved first: creeping flow, then
-Brinkman flow in the felt and Navier-Stokes flow in the slots, with
-Brezzi-Douglas-Marini velocities, whose normal component is continuous. The
-inlet then carries the given flow rate, and the velocity is free of
-divergence. The half-cell
-is potentiostatic, with the solid at zero on the current collector and the
+and leaves through the other. The flow is solved first: Brinkman flow in the
+felt and Navier-Stokes flow in the slots, with Brezzi-Douglas-Marini
+velocities, whose normal component is continuous. The inlet then carries the
+given flow rate, and the velocity is free of divergence. The half-cell is
+potentiostatic, with the solid at zero on the current collector and the
 electrolyte at -V on the membrane. At each applied voltage of the sweep, the
 voltage is ramped from the previous one, and the cell is stepped in time to
 its steady state.
@@ -62,7 +61,7 @@ from rfbnics.cells import (
     RedoxHalfCell,
 )
 from rfbnics.materials import PorousElectrode, RedoxCouple
-from rfbnics.models import ChannelFeltFlow, CreepingChannelFeltFlow
+from rfbnics.models import ChannelFeltFlow
 from rfbnics.operation import potentiostatic
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -113,9 +112,17 @@ MUMPS = {"mat_mumps_icntl_14": 200}
 """More working space for MUMPS's LU factorization than its estimate, in
 percent, which falls short for the half-cell on these meshes."""
 
-FLOW_SOLVER = {"snes_rtol": 1e-8}
-"""Newton's method for the flow. Round-off stops its residual at a few 1e-10
-of the first, above sumfem's default relative tolerance."""
+FLOW_SOLVER = {
+    "snes_rtol": 1e-8,
+    "ksp_type": "gmres",
+    "ksp_rtol": 1e-12,
+    "ksp_max_it": 500,
+    "snes_lag_preconditioner": -2,
+}
+"""Newton's method for the flow, from rest. Its first Jacobian is the operator of
+creeping flow, and GMRES reuses its LU factorization in every iteration, as
+inertia changes the Jacobian little. Round-off stops the residual at a few
+1e-10 of the first, above sumfem's default relative tolerance."""
 
 OUT_OF_CORE_FLOW_SOLVER = {**FLOW_SOLVER, "mat_mumps_icntl_22": 1}
 """Newton's method for the flow with MUMPS's factors on disk, in the directory
@@ -153,7 +160,7 @@ def create_flow(
     domain: symbolic.Domain,
     inlet_velocity: float,
     thickness_axis: int,
-) -> tuple[symbolic.Field, symbolic.Parameter, symbolic.Parameter, list, list]:
+) -> tuple[symbolic.Field, symbolic.Parameter, symbolic.Parameter, symbolic.System, list]:
     """Create the steady flow: Brinkman in the felt, Navier-Stokes in the slots.
 
     RfbFoam keeps the convection in the felt too, but there it is about 1e-4 of
@@ -170,7 +177,7 @@ def create_flow(
 
     Returns:
         The velocity, the viscosity and the density of the electrolyte, the
-        creeping and the full flow systems, and their Dirichlet conditions.
+        flow system, and its Dirichlet conditions.
     """
     fluid = electrolyte
     inverse_permeability = 1.0 / float(symbolic.value_at_defaults(felt.permeability))
@@ -186,7 +193,6 @@ def create_flow(
     speed = symbolic.Parameter("inlet_speed", domain, default=inlet_velocity, unit=velocity)
     gdim = domain.gdim
     inflow = -speed * ufl.unit_vector(thickness_axis, gdim)
-    # First the creeping flow, which is linear, then the flow itself from it.
     # The electrolyte enters the inlet with a given velocity, the other
     # boundaries but the outlet are no-slip walls, and the outlet is free of
     # traction. The Dirichlet conditions fix the normal component, and the
@@ -195,23 +201,14 @@ def create_flow(
     p = symbolic.Field("p", domain, ("DG", 0), unit=syu.pascal, scale=pressure_scale)
     porosity, permeability, channels = felt.porosity, felt.permeability, meshes.CHANNELS
     walls = ("Walls", "CurrentCollector", "Membrane")
-    creeping = CreepingChannelFeltFlow(
-        "creeping_flow", u, p, porosity, permeability, mu, felt.markers, channels
-    )
     flow = ChannelFeltFlow("flow", u, p, porosity, permeability, mu, rho, felt.markers, channels)
-    # The two flows have the same stress, so they share its facet terms
-    facets = creeping.create_hdiv_facets(
-        "flow_facets", 10.0, {"Inlet": inflow, walls: ufl.zero(gdim)}
-    )
-    systems = [
-        symbolic.build_system(model + facets, check_units=True, factorize_equations=True)
-        for model in (creeping, flow)
-    ]
+    facets = flow.create_hdiv_facets("flow_facets", 10.0, {"Inlet": inflow, walls: ufl.zero(gdim)})
+    system = symbolic.build_system(flow + facets, check_units=True, factorize_equations=True)
     bcs = [
         symbolic.DirichletBC(u, "Inlet", inflow),
         symbolic.DirichletBC(u, walls, 0.0),
     ]
-    return u, mu, rho, systems, bcs
+    return u, mu, rho, system, bcs
 
 
 def create_half_cell(
@@ -409,7 +406,7 @@ def main() -> None:
         permeability=1.0 / to_si(felt_data["inverse_permeability"], 1 / syu.m**2) * syu.m**2,
         bruggeman_exponent=math.log(porosity / tortuosity) / math.log(porosity),
     )
-    u, mu, rho, flow_systems, flow_bcs = create_flow(
+    u, mu, rho, flow, flow_bcs = create_flow(
         electrolyte, medium, domain, inlet_velocity, thickness_axis
     )
     cell = create_half_cell(
@@ -425,13 +422,12 @@ def main() -> None:
     elif isinstance(cell, HybridFiniteVolumeHalfCell):
         conditions += cell.inlet_conditions()
     disc = discrete.discretize(
-        [*flow_systems, *flow_bcs, cell.model, *conditions],
+        [flow, *flow_bcs, cell.model, *conditions],
         discrete.DomainMaps({domain: marked}),
         max_quadrature_degree=4,
     )
     flow_solver = OUT_OF_CORE_FLOW_SOLVER if args.out_of_core_flow else FLOW_SOLVER
-    for system in flow_systems:
-        solvers.Solver(disc[system], flow_bcs, petsc_options=flow_solver).solve()
+    solvers.Solver(disc[flow], flow_bcs, petsc_options=flow_solver).solve()
     cell.initialize(disc)
     clock = symbolic.Clock(domain, dt=1e-2)
     simulation = solvers.Simulation(

@@ -326,7 +326,7 @@ class SolverKind(enum.Enum):
     """Newton's method with GMRES, preconditioned by block Gauss-Seidel."""
 
 
-SOLVER = SolverKind.DIRECT
+SOLVER = SolverKind.PRECONDITIONED
 """The solver of the steady state."""
 
 MAX_PASSES = 200
@@ -385,26 +385,37 @@ def create_petsc_options(solver: SolverKind, splits: dict[str, list[symbolic.Fie
 
 # ## The problem
 #
-# On each mesh, we solve the flow, and discretize the half-cell twice: its
-# steady state, with the time derivatives set to zero, and the half-cell
-# itself, which keeps them. Both share the unknowns:
+# The two electrolytes have the same density and viscosity, so they share the
+# flow. On each mesh, we solve the flow once:
 
 # +
-Problem = tuple[FiniteVolumeHalfCell, symbolic.System, list, discrete.Discretization]
-"""The half-cell, its steady system, its potential conditions and the
-discretization."""
+Flow = tuple[
+    discrete.DomainMaps,
+    PorousMedium,
+    symbolic.Field,
+    symbolic.Parameter,
+    symbolic.Parameter,
+    discrete.Discretization,
+]
+"""The meshes, the felt, the velocity, the viscosity and the density of the
+electrolyte, and the discretization of the flow."""
 
 
-def create_problem(size: float, model: str) -> Problem:
-    """Solve the flow and discretize the half-cell of one model on one mesh.
+def create_flow(size: float) -> Flow:
+    """Create the mesh and the felt of one size, and solve the flow on them.
 
     Args:
         size: The cell size, in mm.
-        model: ``"supported"`` or ``"full"``.
 
     Returns:
-        The problem.
+        The flow.
+
+    Raises:
+        ValueError: If the electrolytes differ in density or viscosity.
     """
+    properties = ("density", "kinematic_viscosity")
+    if any(data["supported"][key] != data["full"][key] for key in properties):
+        raise ValueError("The electrolytes differ in density or viscosity.")
     felt = ftff.FELT
     marked, domain = meshes.create_mesh(
         functools.partial(meshes.create_ftff_cell, felt=felt),
@@ -426,10 +437,43 @@ def create_problem(size: float, model: str) -> Problem:
         permeability=1.0 / to_si(felt_data["inverse_permeability"], 1 / syu.m**2) * syu.m**2,
         bruggeman_exponent=math.log(porosity / tortuosity) / math.log(porosity),
     )
-    u, mu, rho, flow_systems, flow_bcs = ftff.create_flow(
-        data[model], medium, domain, ftff.INLET_VELOCITY["fast"], 2
+    u, mu, rho, flow, bcs = ftff.create_flow(
+        data["supported"], medium, domain, ftff.INLET_VELOCITY["fast"], 2
     )
-    cell = create_half_cell(model, domain, medium, u, mu, rho)
+    maps = discrete.DomainMaps({domain: marked})
+    disc = discrete.discretize([flow, *bcs], maps, max_quadrature_degree=4)
+    solvers.Solver(disc[flow], bcs, petsc_options=ftff.FLOW_SOLVER).solve()
+    if MPI.COMM_WORLD.rank == 0:
+        cells = marked.mesh.topology.index_map(3).size_global
+        print(f"h = {size} mm: {cells} cells", flush=True)
+    return maps, medium, u, mu, rho, disc
+
+
+flows = {size: create_flow(size) for size in SIZES}
+# -
+
+# For each model, we discretize the half-cell twice: its steady state, with the
+# time derivatives set to zero, and the half-cell itself, which keeps them.
+# Both share the unknowns, and take the velocity from the flow:
+
+# +
+Problem = tuple[FiniteVolumeHalfCell, symbolic.System, list, discrete.Discretization]
+"""The half-cell, its steady system, its potential conditions and the
+discretization."""
+
+
+def create_problem(flow: Flow, model: str) -> Problem:
+    """Discretize the half-cell of one model in a flow.
+
+    Args:
+        flow: The flow, see :func:`create_flow`.
+        model: ``"supported"`` or ``"full"``.
+
+    Returns:
+        The problem.
+    """
+    maps, medium, u, mu, rho, flow_disc = flow
+    cell = create_half_cell(model, u.domain, medium, u, mu, rho)
     steady = symbolic.build_system(
         cell.model,
         substitutions={c.dot: ufl.zero(c.ufl_shape) for c in cell.concentrations.values()},
@@ -437,21 +481,15 @@ def create_problem(size: float, model: str) -> Problem:
         factorize_equations=True,
     )
     conditions = cell.potential_conditions()
-    disc = discrete.discretize(
-        [*flow_systems, *flow_bcs, steady, cell.model, *conditions],
-        discrete.DomainMaps({domain: marked}),
-        max_quadrature_degree=4,
-    )
-    for system in flow_systems:
-        solvers.Solver(disc[system], flow_bcs, petsc_options=ftff.FLOW_SOLVER).solve()
-    if MPI.COMM_WORLD.rank == 0:
-        cells = marked.mesh.topology.index_map(3).size_global
-        print(f"{model}, h = {size} mm: {cells} cells", flush=True)
+    disc = discrete.discretize([steady, cell.model, *conditions], maps, max_quadrature_degree=4)
+    disc.function(u).interpolate(flow_disc.function(u))
     return cell, steady, conditions, disc
 
 
 problems = {
-    (size, model): create_problem(size, model) for size in SIZES for model in ("supported", "full")
+    (size, model): create_problem(flows[size], model)
+    for size in SIZES
+    for model in ("supported", "full")
 }
 # -
 
