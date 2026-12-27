@@ -487,6 +487,7 @@ def create_flow(size: float) -> Flow:
         ("Electrode",),
         porosity=porosity,
         permeability=1.0 / to_si(felt_data["inverse_permeability"], 1 / syu.m**2) * syu.m**2,
+        forchheimer=to_si(felt_data["forchheimer"], 1 / syu.m) / syu.m,
         bruggeman_exponent=math.log(porosity / tortuosity) / math.log(porosity),
     )
     u, mu, rho, flow, bcs = ftff.create_flow(

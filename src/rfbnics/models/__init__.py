@@ -8,10 +8,9 @@
 """
 
 from .electrode_flow import DarcyFlow, ElectrodeFlow, FlowSetup
-from .flow import ChannelFeltFlow, ChannelFeltForchheimerFlow, CreepingChannelFeltFlow
+from .flow import ChannelFeltForchheimerFlow, CreepingChannelFeltFlow
 
 __all__ = [
-    "ChannelFeltFlow",
     "ChannelFeltForchheimerFlow",
     "CreepingChannelFeltFlow",
     "DarcyFlow",

@@ -7,6 +7,10 @@ tortuosity = 1.18
 effective_conductivity = { value = 275.78, unit = "S/m" }
 specific_area = { value = 58225.0, unit = "1/m" }
 inverse_permeability = { value = 9.18e10, unit = "1/m**2" }
+# The coefficient beta of Forchheimer's drag: Ergun's
+# 1.75 (1 - porosity) / (L_p porosity^3), with the pore length L_p = 100 um of
+# RfbFoam's case FTFF_Model
+forchheimer = { value = 2730.6165236, unit = "1/m" }
 
 # The mass transfer coefficient of the felt under flow,
 # k = coefficient (|u| / reference_speed)^exponent

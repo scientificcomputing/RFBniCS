@@ -7,14 +7,14 @@ side of the current collector. The materials are the parameter files
 ``electrolytes/iron_supported``, ``electrodes/ftff_felt`` and ``couples/iron``.
 
 The electrolyte enters through one slot, crosses the felt along its length
-and leaves through the other. The flow is solved first: Brinkman flow in the
-felt and Navier-Stokes flow in the slots, with Brezzi-Douglas-Marini
-velocities, whose normal component is continuous. The inlet then carries the
-given flow rate, and the velocity is free of divergence. The half-cell is
-potentiostatic, with the solid at zero on the current collector and the
-electrolyte at -V on the membrane. At each applied voltage of the sweep, the
-voltage is ramped from the previous one, and the cell is stepped in time to
-its steady state.
+and leaves through the other. The flow is solved first:
+Darcy-Brinkman-Forchheimer flow in the felt and Navier-Stokes flow in the
+slots, with Brezzi-Douglas-Marini velocities, whose normal component is
+continuous. The inlet then carries the given flow rate, and the velocity is
+free of divergence. The half-cell is potentiostatic, with the solid at zero on
+the current collector and the electrolyte at -V on the membrane. At each
+applied voltage of the sweep, the voltage is ramped from the previous one, and
+the cell is stepped in time to its steady state.
 
 In 3D the mesh is the whole cell. In 2D it is the section along the felt's
 length and thickness; the slots are uniform across the felt's width but for
@@ -61,7 +61,7 @@ from rfbnics.cells import (
     RedoxHalfCell,
 )
 from rfbnics.materials import PorousElectrode, RedoxCouple
-from rfbnics.models import ChannelFeltFlow
+from rfbnics.models import ChannelFeltForchheimerFlow
 from rfbnics.operation import potentiostatic
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -144,16 +144,15 @@ def create_flow(
     inlet_velocity: float,
     thickness_axis: int,
 ) -> tuple[symbolic.Field, symbolic.Parameter, symbolic.Parameter, symbolic.System, list]:
-    """Create the steady flow: Brinkman in the felt, Navier-Stokes in the slots.
+    """Create the steady flow: with Darcy and Forchheimer drag in the felt, free in the slots.
 
-    RfbFoam keeps the convection in the felt too, but there it is about 1e-4 of
-    the Darcy drag. The electrolyte enters the inlet against the axis of the
-    felt's thickness. The velocity is of the lowest-order Brezzi-Douglas-Marini
-    elements, and the pressure is piecewise constant.
+    The electrolyte enters the inlet against the axis of the felt's thickness.
+    The velocity is of the lowest-order Brezzi-Douglas-Marini elements, and the
+    pressure is piecewise constant.
 
     Args:
         electrolyte: The parameters of the electrolyte.
-        felt: The felt, with its porosity and permeability.
+        felt: The felt, with its porosity, permeability and Forchheimer coefficient.
         domain: The domain.
         inlet_velocity: The inlet velocity, in m/s.
         thickness_axis: The axis of the felt's thickness.
@@ -184,7 +183,9 @@ def create_flow(
     p = symbolic.Field("p", domain, ("DG", 0), unit=syu.pascal, scale=pressure_scale)
     porosity, permeability, channels = felt.porosity, felt.permeability, meshes.CHANNELS
     walls = ("Walls", "CurrentCollector", "Membrane")
-    flow = ChannelFeltFlow("flow", u, p, porosity, permeability, mu, rho, felt.markers, channels)
+    flow = ChannelFeltForchheimerFlow(
+        "flow", u, p, porosity, permeability, felt.forchheimer, mu, rho, felt.markers, channels
+    )
     facets = flow.create_hdiv_facets("flow_facets", 10.0, {"Inlet": inflow, walls: ufl.zero(gdim)})
     system = symbolic.build_system(flow + facets, check_units=True, factorize_equations=True)
     bcs = [
@@ -438,6 +439,7 @@ def main() -> None:
         ("Electrode",),
         porosity=porosity,
         permeability=1.0 / to_si(felt_data["inverse_permeability"], 1 / syu.m**2) * syu.m**2,
+        forchheimer=to_si(felt_data["forchheimer"], 1 / syu.m) / syu.m,
         bruggeman_exponent=math.log(porosity / tortuosity) / math.log(porosity),
     )
     u, mu, rho, flow, flow_bcs = create_flow(
