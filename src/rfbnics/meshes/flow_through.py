@@ -77,51 +77,16 @@ def _add_boundaries(dim: int, boundaries: dict[str, list[int]]) -> None:
         gmsh.model.addPhysicalGroup(dim, tags, name=name)
 
 
-def create_ftff_cell(size: float, felt: SlottedFelt) -> None:
-    """Create the Gmsh model of the flow-through flow field cell, in mm.
+def _mark_ftff_boundaries(felt: SlottedFelt) -> None:
+    """Add the physical groups of the boundaries of the 3D flow-through flow field cell.
 
-    The felt spans its width along x, its length along y and its thickness
-    along z: the membrane at z = 0, the current collector at the felt's top,
-    and the slots above it, open at their top.
+    A flat face at z = 0 is the membrane, at the felt's top the current
+    collector, and at the slots' top the inlet or the outlet, by the half of
+    the felt's length it lies in. Every other boundary face is a wall.
 
     Args:
-        size: The largest cell size, in mm.
         felt: The felt.
     """
-    occ = gmsh.model.occ
-
-    def create_slot(center: float) -> int:
-        """Create a slot, a box with half cylinders at its ends.
-
-        Args:
-            center: The center of the slot along the felt's length, in mm.
-
-        Returns:
-            The tag of the slot's volume.
-        """
-        radius = felt.slot_width / 2
-        start, end = felt.slot_ends[0] + radius, felt.slot_ends[1] - radius
-        box = occ.addBox(
-            start,
-            center - radius,
-            felt.thickness,
-            end - start,
-            felt.slot_width,
-            felt.slot_depth,
-        )
-        caps = [
-            occ.addCylinder(x, center, felt.thickness, 0.0, 0.0, felt.slot_depth, radius)
-            for x in (start, end)
-        ]
-        fused, _ = occ.fuse([(3, box)], [(3, cap) for cap in caps])
-        return fused[0][1]
-
-    box = occ.addBox(0.0, 0.0, 0.0, felt.width, felt.length, felt.thickness)
-    slots = [create_slot(center) for center in felt.slot_centers]
-    occ.synchronize()
-    _, fragments = occ.fragment([(3, box)], [(3, s) for s in slots])
-    occ.synchronize()
-    _add_regions(3, fragments)
     boundaries: dict[str, list[int]] = {name: [] for name in FACETS}
     top, tol = felt.thickness + felt.slot_depth, 1e-6
     for dim, tag in gmsh.model.getEntities(2):
@@ -140,6 +105,120 @@ def create_ftff_cell(size: float, felt: SlottedFelt) -> None:
         else:
             boundaries["Walls"].append(tag)
     _add_boundaries(2, boundaries)
+
+
+def create_ftff_cell(size: float, felt: SlottedFelt, layers: int | None = None) -> None:
+    """Create the Gmsh model of the flow-through flow field cell, in mm.
+
+    The felt spans its width along x, its length along y and its thickness
+    along z: the membrane at z = 0, the current collector at the felt's top,
+    and the slots above it, open at their top.
+
+    With ``layers``, the felt is the membrane's triangles extruded through its
+    thickness in that many layers of prisms, each split into tetrahedra, and
+    the slots are their openings' triangles extruded in layers of about
+    ``size``. A felt far thinner than it is long then has cells across its
+    thickness without small cells along its length and width.
+
+    Args:
+        size: The largest cell size, in mm; with ``layers``, the size along
+            the membrane.
+        felt: The felt.
+        layers: The number of layers of cells through the felt's thickness,
+            or ``None`` for cells of ``size`` throughout.
+
+    Raises:
+        ValueError: If ``layers`` is less than one.
+    """
+    if layers is not None and layers < 1:
+        raise ValueError(f"The felt needs at least one layer, got {layers}.")
+    occ = gmsh.model.occ
+    radius = felt.slot_width / 2
+    start, end = felt.slot_ends[0] + radius, felt.slot_ends[1] - radius
+
+    def create_slot(center: float) -> int:
+        """Create a slot, a box with half cylinders at its ends.
+
+        Args:
+            center: The center of the slot along the felt's length, in mm.
+
+        Returns:
+            The tag of the slot's volume.
+        """
+        box = occ.addBox(
+            start,
+            center - radius,
+            felt.thickness,
+            end - start,
+            felt.slot_width,
+            felt.slot_depth,
+        )
+        caps = [
+            occ.addCylinder(x, center, felt.thickness, 0.0, 0.0, felt.slot_depth, radius)
+            for x in (start, end)
+        ]
+        fused, _ = occ.fuse([(3, box)], [(3, cap) for cap in caps])
+        return fused[0][1]
+
+    def create_opening(center: float) -> int:
+        """Create a slot's opening in the plane z = 0, a rectangle with half disks at its ends.
+
+        Args:
+            center: The center of the slot along the felt's length, in mm.
+
+        Returns:
+            The tag of the opening's surface.
+        """
+        rectangle = occ.addRectangle(start, center - radius, 0.0, end - start, felt.slot_width)
+        disks = [occ.addDisk(x, center, 0.0, radius, radius) for x in (start, end)]
+        fused, _ = occ.fuse([(2, rectangle)], [(2, disk) for disk in disks])
+        return fused[0][1]
+
+    if layers is None:
+        box = occ.addBox(0.0, 0.0, 0.0, felt.width, felt.length, felt.thickness)
+        slots = [create_slot(center) for center in felt.slot_centers]
+        occ.synchronize()
+        _, fragments = occ.fragment([(3, box)], [(3, s) for s in slots])
+        occ.synchronize()
+        _add_regions(3, fragments)
+    else:
+        # The membrane, split by the slots' openings, extruded through the felt
+        membrane = occ.addRectangle(0.0, 0.0, 0.0, felt.width, felt.length)
+        openings = [create_opening(center) for center in felt.slot_centers]
+        _, pieces = occ.fragment([(2, membrane)], [(2, o) for o in openings])
+        openings = [piece[0][1] for piece in pieces[1:]]
+        felt_columns = occ.extrude(
+            pieces[0], 0.0, 0.0, felt.thickness, numElements=[layers], recombine=False
+        )
+        occ.synchronize()
+
+        def is_top(dim: int, tag: int) -> bool:
+            """Whether a face lies in the plane of the felt's top."""
+            _, _, zmin, _, _, zmax = gmsh.model.getBoundingBox(dim, tag)
+            return abs(zmin - felt.thickness) < 1e-6 and abs(zmax - felt.thickness) < 1e-6
+
+        def center_of(dim: int, tag: int) -> tuple[float, float]:
+            """The center of mass of a face, along the felt's width and length."""
+            x, y, _ = occ.getCenterOfMass(dim, tag)
+            return round(x, 6), round(y, 6)
+
+        # The slots, extruded from the tops of the openings' columns
+        tops = {center_of(d, t): t for d, t in felt_columns if d == 2 and is_top(d, t)}
+        slot_layers = max(1, round(felt.slot_depth / size))
+        slots = [
+            occ.extrude(
+                [(2, tops[center_of(2, opening)])],
+                0.0,
+                0.0,
+                felt.slot_depth,
+                numElements=[slot_layers],
+                recombine=False,
+            )
+            for opening in openings
+        ]
+        occ.synchronize()
+        _add_regions(3, [[(d, t) for d, t in entities] for entities in (felt_columns, *slots)])
+    _mark_ftff_boundaries(felt)
     gmsh.option.setNumber("Mesh.MeshSizeMax", size)
     gmsh.model.mesh.generate(3)
 
