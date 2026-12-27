@@ -117,7 +117,13 @@
 # \end{aligned}
 # $$ (ftff-bruggeman-exponent)
 #
-# The flow is Brinkman's in the felt and Navier-Stokes's in the slots.
+# The flow is based on the same model as RfbFoam's {footcite}`Barzegari2026`:
+# Darcy-Brinkman-Forchheimer flow in the felt, {eq}`darcy-brinkman-forchheimer`,
+# and Navier-Stokes flow in the slots, see
+# {doc}`the flow of the electrolyte </docs/model/flow>`. The permeability and
+# the Forchheimer coefficient of the felt are those of RfbFoam's case. At this
+# velocity, the convection and Forchheimer's drag in the felt change the flow
+# little, but with them the two codes solve the same flow.
 #
 # We import the relevant packages:
 
@@ -150,7 +156,7 @@ from sumfem.symbolic.si import CONCENTRATION, DENSITY, si_factor, to_si
 from rfbnics import meshes, parameters
 from rfbnics.cells import FiniteVolumeHalfCell, HalfCell, HybridFiniteVolumeHalfCell
 from rfbnics.materials import PorousElectrode, RedoxCouple
-from rfbnics.models import ChannelFeltFlow
+from rfbnics.models import ChannelFeltForchheimerFlow
 from rfbnics.operation import potentiostatic
 
 # -
@@ -261,11 +267,11 @@ def create_flow(
 ) -> tuple[
     symbolic.Field, symbolic.Field, symbolic.Parameter, symbolic.Parameter, symbolic.System, list
 ]:
-    """Create the steady flow: Brinkman in the felt, Navier-Stokes in the slots.
+    """Create the steady flow: with Darcy and Forchheimer drag in the felt, free in the slots.
 
     Args:
         electrolyte: The parameters of the electrolyte.
-        felt: The felt, with its porosity and permeability.
+        felt: The felt, with its porosity, permeability and Forchheimer coefficient.
         domain: The domain.
 
     Returns:
@@ -290,7 +296,9 @@ def create_flow(
     porosity, permeability, channels = felt.porosity, felt.permeability, meshes.CHANNELS
     inflow = -speed * ufl.unit_vector(gdim - 1, gdim)
     walls = ("Walls", "CurrentCollector", "Membrane")
-    flow = ChannelFeltFlow("flow", u, p, porosity, permeability, mu, rho, felt.markers, channels)
+    flow = ChannelFeltForchheimerFlow(
+        "flow", u, p, porosity, permeability, felt.forchheimer, mu, rho, felt.markers, channels
+    )
     facets = flow.create_hdiv_facets("flow_facets", 10.0, {"Inlet": inflow, walls: ufl.zero(gdim)})
     system = symbolic.build_system(flow + facets, check_units=True, factorize_equations=True)
     bcs = [symbolic.DirichletBC(u, "Inlet", inflow), symbolic.DirichletBC(u, walls, 0.0)]
@@ -542,6 +550,7 @@ def solve_steady_state(
         ("Electrode",),
         porosity=porosity,
         permeability=1.0 / to_si(felt_data["inverse_permeability"], 1 / syu.m**2) * syu.m**2,
+        forchheimer=to_si(felt_data["forchheimer"], 1 / syu.m) / syu.m,
         bruggeman_exponent=math.log(porosity / tortuosity) / math.log(porosity),
     )
     u, p, mu, rho, flow, flow_bcs = create_flow(data["electrolyte"], felt, domain)
