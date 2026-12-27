@@ -5,6 +5,7 @@
 
 density = { value = 1015.0, unit = "kg/m**3" }
 kinematic_viscosity = { value = 1.126e-6, unit = "m**2/s" }
+# RfbFoam's case files; the paper reports a measured 34.0 +- 1.0 S/m
 conductivity = { value = 34.84, unit = "S/m" }
 temperature = { value = 293.5, unit = "K" }
 

@@ -32,6 +32,8 @@ An {py:class}`electrolyte <sumfem.electrochemistry.Electrolyte>` has
 - Faraday's constant $F$, in C/mol, and the gas constant $R$, in J/(mol K).
 ```
 
+(electrolyte-transport)=
+
 ## Each ion diffuses, migrates and flows with the electrolyte
 
 The Nernst-Planck flux of ion $k$, in mol/(m² s), sums its diffusion, its
@@ -142,6 +144,8 @@ take the concentration of one ion, the balanced ion, from
 and the balances of the other ions imply it, see
 {eq}`redox-half-cell-charge-sum`.
 ```
+
+(electrolyte-supported)=
 
 ## An excess of supporting electrolyte carries the current
 

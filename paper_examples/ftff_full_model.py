@@ -15,10 +15,13 @@
 # # Migration in the flow-through half-cell
 #
 # We solve the steady state of the case of `examples/ftff_validation.py`,
-# RfbFoam's validation case {footcite}`Barzegari2026`, with two models of
-# {doc}`the electrolyte <../docs/model/electrolyte>`: an excess of supporting
-# electrolyte, as in RfbFoam, and the full model, which transports every ion
-# with migration. We compare their polarization curves.
+# RfbFoam's validation case {footcite}`Barzegari2026`, with two models of the
+# electrolyte:
+#
+# - An excess of supporting electrolyte, as in RfbFoam, see
+#   {ref}`electrolyte-supported`
+# - The full model, which transports every ion with migration, see
+#   {ref}`electrolyte-transport`
 #
 # We show how to:
 #
@@ -126,9 +129,12 @@ PAPER_SIZES = (0.25,)
 # ## The conductivity
 #
 # The diffusivities of $\mathrm{H^+}$ and $\mathrm{Cl^-}$ in `iron_hcl.toml`
-# hold at infinite dilution, so {eq}`ionic-conductivity` exceeds the
-# conductivity $\kappa_0$ of `iron_supported.toml`. We scale both by a factor
-# $s$, so that the two models conduct equally at the inlet:
+# hold at infinite dilution {footcite}`Vanysek2016`. In the concentrated
+# electrolyte, they make {eq}`ionic-conductivity` exceed the measured
+# conductivity $\kappa_0$ of `iron_supported.toml`. We therefore fit the
+# acid's diffusivities to $\kappa_0$ with a factor $s$. The two models then
+# conduct equally at the inlet, and the comparison isolates the
+# supporting-electrolyte assumption:
 #
 # $$
 # \begin{aligned}
