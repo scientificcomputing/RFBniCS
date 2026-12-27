@@ -334,8 +334,11 @@ def create_half_cell(
 # tutorial
 # [Segregated solves](https://scientificcomputing.github.io/sumfem/main/docs/tutorials/14_segregated_solves.html).
 # With one pass per Newton step, the iteration is segregated, as in RfbFoam.
-# With GMRES, the pass preconditions Newton's linear systems.
-# `SOLVER` picks the solver of the sweep:
+# With GMRES, the pass preconditions Newton's linear systems. The pass needs no
+# LU factorization: incomplete LU factorizations precondition the splits of the
+# ions, and BoomerAMG's algebraic multigrid those of the potentials, which
+# saves most of the memory on fine meshes. `SOLVER` picks the solver of the
+# sweep:
 
 
 # +
@@ -349,10 +352,15 @@ class SolverKind(enum.Enum):
     """Newton's method with one pass of block Gauss-Seidel per step."""
 
     PRECONDITIONED = enum.auto()
-    """Newton's method with GMRES, preconditioned by block Gauss-Seidel."""
+    """Newton's method with GMRES, preconditioned by block Gauss-Seidel with
+    LU of each split."""
+
+    ITERATIVE = enum.auto()
+    """Newton's method with GMRES, preconditioned by block Gauss-Seidel with
+    incomplete LU and algebraic multigrid."""
 
 
-SOLVER = SolverKind.PRECONDITIONED
+SOLVER = SolverKind.ITERATIVE
 """The solver of the steady state."""
 
 MAX_PASSES = 200
@@ -386,14 +394,30 @@ def create_petsc_options(solver: SolverKind, splits: dict[str, list[symbolic.Fie
     """
     if solver is SolverKind.DIRECT:
         return ftff.CELL_SOLVER
-    lu = {"ksp_type": "preonly", "pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}
+    lu = {"pc_type": "lu", "pc_factor_mat_solver_type": "mumps", **ftff.MUMPS}
+    ilu = {"pc_type": "bjacobi", "sub_pc_type": "ilu", "sub_pc_factor_levels": 1}
+    amg = {"pc_type": "hypre", "pc_hypre_type": "boomeramg"}
+
+    def create_block(name: str) -> dict:
+        """Create the options of one split's preconditioner.
+
+        Args:
+            name: The name of the split.
+
+        Returns:
+            The options, without the split's prefix.
+        """
+        if solver is not SolverKind.ITERATIVE:
+            return lu
+        return amg if name in ("phi_s", "phi_l") else ilu
+
     gauss_seidel = {
         "pc_type": "fieldsplit",
         "pc_fieldsplit_type": "multiplicative",
         **{
             f"fieldsplit_{name}_{key}": value
             for name in splits
-            for key, value in {**lu, **ftff.MUMPS}.items()
+            for key, value in {"ksp_type": "preonly", **create_block(name)}.items()
         },
     }
     if solver is SolverKind.SEGREGATED:
@@ -404,6 +428,8 @@ def create_petsc_options(solver: SolverKind, splits: dict[str, list[symbolic.Fie
             **gauss_seidel,
         }
     newton = {k: v for k, v in ftff.CELL_SOLVER.items() if k not in ftff.MUMPS}
+    if solver is SolverKind.ITERATIVE:
+        newton |= {"ksp_gmres_restart": 200, "ksp_max_it": 2000}
     return {**newton, **gauss_seidel}
 
 
@@ -686,7 +712,7 @@ if MPI.COMM_WORLD.rank == 0:
 # The half-cell keeps its time derivatives, e.g. to charge, rest and discharge.
 # From the initial state, we step the voltage to `TRANSIENT_VOLTAGE` and step
 # in time until the cell is steady, with the backward Euler scheme and
-# `SolverKind.PRECONDITIONED`. The time steps grow from short ones, as the
+# `SolverKind.ITERATIVE`. The time steps grow from short ones, as the
 # layer at the membrane, {eq}`redox-half-cell-membrane-balance`, is thin when
 # the current sets in:
 
@@ -719,7 +745,7 @@ def run_transient(problem: Problem, model: str) -> pd.DataFrame:
         conditions,
         clock=clock,
         scheme=solvers.BDF(1),
-        petsc_options=create_petsc_options(SolverKind.PRECONDITIONED, splits),
+        petsc_options=create_petsc_options(SolverKind.ITERATIVE, splits),
         check_units=True,
         factorize_equations=True,
         time_scale=1e3,

@@ -23,7 +23,8 @@ data to the folder `results` of the working directory. Run one as a script, e.g.
 [`ftff_full_model.py`](ftff_full_model.py) makes no figure of the paper yet. It solves RfbFoam's
 validation case with migration, every ion transported, and with an excess of supporting
 electrolyte. Its `SOLVER` chooses Newton's method with LU, block Gauss-Seidel passes as a field
-split, or that field split as the preconditioner of GMRES. It also steps both
+split, or that field split as the preconditioner of GMRES, with LU of each split or, by
+default, with incomplete LU and algebraic multigrid. It also steps both
 models in time after a step of the voltage. It writes `ftff_full_model_polarization.pdf`,
 `ftff_full_model_<mesh>.csv`, `ftff_full_model_transient.pdf` and
 `ftff_full_model_transient_<model>_<mesh>.csv`, where `<mesh>` is `h<size>`, followed by
