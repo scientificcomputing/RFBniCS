@@ -442,7 +442,7 @@ def create_flow(size: float) -> Flow:
     )
     maps = discrete.DomainMaps({domain: marked})
     disc = discrete.discretize([flow, *bcs], maps, max_quadrature_degree=4)
-    solvers.Solver(disc[flow], bcs, petsc_options=ftff.FLOW_SOLVER).solve()
+    ftff.solve_flow(disc, flow, bcs)
     if MPI.COMM_WORLD.rank == 0:
         cells = marked.mesh.topology.index_map(3).size_global
         print(f"h = {size} mm: {cells} cells", flush=True)

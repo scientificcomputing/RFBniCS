@@ -27,7 +27,7 @@ next to this repository.
 
 Usage: ``python3 examples/ftff_validation.py [--dimension 3]
 [--size 0.4] [--flow fast|slow] [--voltages 0.8 1.0 1.2]
-[--discretization cg|fv|dg|hybrid] [--condense] [--out-of-core-flow]
+[--discretization cg|fv|dg|hybrid] [--condense]
 [--materials examples] [--results results/rfbfoam/validation] [--rfbfoam ../RfbFoam]``.
 """
 
@@ -114,20 +114,28 @@ percent, which falls short for the half-cell on these meshes."""
 
 FLOW_SOLVER = {
     "snes_rtol": 1e-8,
-    "ksp_type": "gmres",
-    "ksp_rtol": 1e-12,
-    "ksp_max_it": 500,
-    "snes_lag_preconditioner": -2,
+    "snes_ksp_ew": True,
+    "ksp_type": "fgmres",
+    "ksp_gmres_restart": 200,
+    "ksp_max_it": 2000,
+    "pc_type": "fieldsplit",
+    "pc_fieldsplit_type": "schur",
+    "pc_fieldsplit_schur_fact_type": "full",
+    "pc_fieldsplit_schur_precondition": "selfp",
+    "fieldsplit_velocity_ksp_type": "preonly",
+    "fieldsplit_velocity_pc_type": "gamg",
+    "fieldsplit_pressure_ksp_type": "preonly",
+    "fieldsplit_pressure_pc_type": "hypre",
+    "fieldsplit_pressure_pc_hypre_type": "boomeramg",
 }
-"""Newton's method for the flow, from rest. Its first Jacobian is the operator of
-creeping flow, and GMRES reuses its LU factorization in every iteration, as
-inertia changes the Jacobian little. Round-off stops the residual at a few
+"""Newton's method for the flow, from rest, with Krylov solves whose tolerance
+follows the progress of Newton's method (Eisenstat and Walker). The
+preconditioner eliminates the velocity: algebraic multigrid solves for the
+velocity, and for the pressure's Schur complement, approximated with the
+diagonal of the velocity's block. The drag dominates that block in the felt,
+where the approximation is close. Unlike LU's factors, the preconditioner
+grows with the mesh like the matrix. Round-off stops the residual at a few
 1e-10 of the first, above sumfem's default relative tolerance."""
-
-OUT_OF_CORE_FLOW_SOLVER = {**FLOW_SOLVER, "mat_mumps_icntl_22": 1}
-"""Newton's method for the flow with MUMPS's factors on disk, in the directory
-``MUMPS_OOC_TMPDIR``, for meshes whose factors of the flow outgrow the memory.
-The solution is the same."""
 
 CELL_SOLVER = {
     "snes_linesearch_type": "bt",
@@ -209,6 +217,25 @@ def create_flow(
         symbolic.DirichletBC(u, walls, 0.0),
     ]
     return u, mu, rho, system, bcs
+
+
+def solve_flow(
+    disc: discrete.Discretization, system: symbolic.System, bcs: list[symbolic.DirichletBC]
+) -> None:
+    """Solve the flow with :data:`FLOW_SOLVER`.
+
+    Args:
+        disc: The discretization, which holds the flow's unknowns.
+        system: The flow system, see :func:`create_flow`.
+        bcs: The Dirichlet conditions of the flow.
+    """
+    velocity, pressure = system.unknowns
+    solvers.Solver(
+        disc[system],
+        bcs,
+        petsc_options=FLOW_SOLVER,
+        field_splits={"velocity": [velocity], "pressure": [pressure]},
+    ).solve()
 
 
 def create_half_cell(
@@ -346,11 +373,6 @@ def main() -> None:
         help="eliminate the gradients of finite volumes before each LU solve",
     )
     parser.add_argument(
-        "--out-of-core-flow",
-        action="store_true",
-        help="keep the LU factors of the flow on disk, in MUMPS_OOC_TMPDIR",
-    )
-    parser.add_argument(
         "--materials", type=pathlib.Path, default=ROOT / "examples", help="folder of the materials"
     )
     parser.add_argument(
@@ -426,8 +448,7 @@ def main() -> None:
         discrete.DomainMaps({domain: marked}),
         max_quadrature_degree=4,
     )
-    flow_solver = OUT_OF_CORE_FLOW_SOLVER if args.out_of_core_flow else FLOW_SOLVER
-    solvers.Solver(disc[flow], flow_bcs, petsc_options=flow_solver).solve()
+    solve_flow(disc, flow, flow_bcs)
     cell.initialize(disc)
     clock = symbolic.Clock(domain, dt=1e-2)
     simulation = solvers.Simulation(
