@@ -1377,11 +1377,17 @@ class FiniteVolumeHalfCell(HalfCell):
         name, e, inlet = self._name, self._electrolyte, self._inlet_markers
         regions = tuple(region for _, region in self._regions)
         # The fit takes no normal derivative on the outlet, the collector and
-        # the walls, and no condition on the membrane, see the class
+        # the walls, and no total flux on the membrane. The class
+        # documentation explains both conditions.
         no_derivative = tuple(
             marker
             for marker in (*self._outlet, *(self._collector or ()), *self._walls)
             if marker not in inlet
+        )
+        membrane = tuple(
+            marker
+            for marker in (self._membrane or ())
+            if marker not in inlet and marker not in no_derivative
         )
         return {
             f"{name}_{ion}": FiniteVolumeNernstPlanck(
@@ -1396,6 +1402,7 @@ class FiniteVolumeHalfCell(HalfCell):
                 inlet=inlet,
                 inlet_value=self._inlet[ion] if inlet else None,
                 outlets=no_derivative,
+                closed=() if ion == self._proton_flux else membrane,
             )
             for ion, gradient in self.gradients.items()
         }
