@@ -9,6 +9,7 @@ its length and leaves through the other. The models are in mm, which
 import dataclasses
 
 import gmsh
+import numpy as np
 
 __all__ = [
     "CHANNELS",
@@ -107,7 +108,9 @@ def _mark_ftff_boundaries(felt: SlottedFelt) -> None:
     _add_boundaries(2, boundaries)
 
 
-def create_ftff_cell(size: float, felt: SlottedFelt, layers: int | None = None) -> None:
+def create_ftff_cell(
+    size: float, felt: SlottedFelt, layers: int | None = None, grading: float = 1.0
+) -> None:
     """Create the Gmsh model of the flow-through flow field cell, in mm.
 
     The felt spans its width along x, its length along y and its thickness
@@ -118,7 +121,9 @@ def create_ftff_cell(size: float, felt: SlottedFelt, layers: int | None = None) 
     thickness in that many layers of prisms, each split into tetrahedra, and
     the slots are their openings' triangles extruded in layers of about
     ``size``. A felt far thinner than it is long then has cells across its
-    thickness without small cells along its length and width.
+    thickness without small cells along its length and width. Each layer is
+    ``grading`` times as thick as the one below it, so a grading above one
+    resolves a boundary layer at the membrane.
 
     Args:
         size: The largest cell size, in mm; with ``layers``, the size along
@@ -126,12 +131,19 @@ def create_ftff_cell(size: float, felt: SlottedFelt, layers: int | None = None) 
         felt: The felt.
         layers: The number of layers of cells through the felt's thickness,
             or ``None`` for cells of ``size`` throughout.
+        grading: The ratio of the thickness of each layer to that of the
+            layer below it.
 
     Raises:
-        ValueError: If ``layers`` is less than one.
+        ValueError: If ``layers`` is less than one, if ``grading`` is not
+            positive, or if ``grading`` is not one without ``layers``.
     """
     if layers is not None and layers < 1:
         raise ValueError(f"The felt needs at least one layer, got {layers}.")
+    if grading <= 0.0:
+        raise ValueError(f"The grading must be positive, got {grading}.")
+    if layers is None and grading != 1.0:
+        raise ValueError("Only layers can be graded.")
     occ = gmsh.model.occ
     radius = felt.slot_width / 2
     start, end = felt.slot_ends[0] + radius, felt.slot_ends[1] - radius
@@ -187,8 +199,15 @@ def create_ftff_cell(size: float, felt: SlottedFelt, layers: int | None = None) 
         openings = [create_opening(center) for center in felt.slot_centers]
         _, pieces = occ.fragment([(2, membrane)], [(2, o) for o in openings])
         openings = [piece[0][1] for piece in pieces[1:]]
+        thicknesses = grading ** np.arange(layers)
         felt_columns = occ.extrude(
-            pieces[0], 0.0, 0.0, felt.thickness, numElements=[layers], recombine=False
+            pieces[0],
+            0.0,
+            0.0,
+            felt.thickness,
+            numElements=[1] * layers,
+            heights=list(np.cumsum(thicknesses) / thicknesses.sum()),
+            recombine=False,
         )
         occ.synchronize()
 

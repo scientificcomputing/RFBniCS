@@ -32,9 +32,10 @@
 # - Step the same half-cell in time to its steady state
 #
 # ```{note}
-# Run the notebook in serial on the mesh of `SIZES`. For the finer mesh of
-# `PAPER_SIZES`, set `SIZES = PAPER_SIZES` and run
-# `mpirun -n 4 python3 ftff_full_model.py` in the folder `paper_examples`.
+# Run the notebook in serial on the mesh of `SIZES`. For the mesh of the
+# paper, set `SIZES, LAYERS, GRADING = PAPER_SIZES, PAPER_LAYERS, PAPER_GRADING`
+# and run `mpirun -n 4 python3 ftff_full_model.py` in the folder
+# `paper_examples`.
 # ```
 #
 # ## The full model
@@ -119,15 +120,40 @@ if MPI.COMM_WORLD.rank == 0:
     for name, table in data.items():
         print(f"{name}:\n{parameters.describe(table, '  ')}")
 
-# We solve on the meshes of `SIZES`, with the cell size in mm, and the paper
-# uses `PAPER_SIZES`:
+# We solve on the meshes of `SIZES`, with the cell size in mm. With `LAYERS`,
+# the felt has that many layers of cells through its thickness, each `GRADING`
+# times as thick as the one below it, see
+# {py:func}`create_ftff_cell <rfbnics.meshes.create_ftff_cell>`. The paper's
+# layers grow away from the membrane, where the full model forms a thin layer:
 
 # +
 SIZES = (0.4,)
 """The cell sizes of the meshes the notebook runs, in mm."""
 
-PAPER_SIZES = (0.25,)
-"""The cell sizes of the meshes of the paper, in mm."""
+LAYERS: int | None = None
+"""The layers of cells through the felt, or ``None`` for cells of the size
+throughout."""
+
+GRADING = 1.0
+"""The ratio of the thickness of each layer to that of the layer below it."""
+
+PAPER_SIZES, PAPER_LAYERS, PAPER_GRADING = (0.4,), 16, 1.2
+"""The cell sizes, the layers and the grading of the paper's meshes."""
+
+
+def create_mesh_name(size: float) -> str:
+    """Create the name of a mesh, for the files of its results.
+
+    Args:
+        size: The cell size, in mm.
+
+    Returns:
+        The name: the size, and the layers and their grading if any.
+    """
+    name = f"h{size:g}"
+    return name if LAYERS is None else f"{name}_layers{LAYERS}_grading{GRADING:g}"
+
+
 # -
 
 # ## The conductivity
@@ -418,7 +444,7 @@ def create_flow(size: float) -> Flow:
         raise ValueError("The electrolytes differ in density or viscosity.")
     felt = ftff.FELT
     marked, domain = meshes.create_mesh(
-        functools.partial(meshes.create_ftff_cell, felt=felt),
+        functools.partial(meshes.create_ftff_cell, felt=felt, layers=LAYERS, grading=GRADING),
         size,
         3,
         syu.millimeter,
@@ -624,7 +650,7 @@ for size in SIZES:
     tables[size] = table
     if MPI.COMM_WORLD.rank == 0:
         results.mkdir(exist_ok=True)
-        table.to_csv(results / f"ftff_full_model_h{size:g}.csv")
+        table.to_csv(results / f"ftff_full_model_{create_mesh_name(size)}.csv")
         print(f"h = {size} mm:")
         display(table.round(4))
 
@@ -747,7 +773,7 @@ if MPI.COMM_WORLD.rank == 0:
             label=model.capitalize(),
         )[0]
         axes.axhline(steady_current, color=line.get_color(), linestyle=":")
-        history.to_csv(results / f"ftff_full_model_transient_{model}_h{size:g}.csv")
+        history.to_csv(results / f"ftff_full_model_transient_{model}_{create_mesh_name(size)}.csv")
     axes.set_xlabel("Time (s)")
     axes.set_ylabel(r"Current density (mA/cm$^2$)")
     axes.grid(True)
@@ -763,10 +789,10 @@ if MPI.COMM_WORLD.rank == 0:
 # current. The difference comes from the membrane: in the full model, the
 # ions that do not cross it form a layer there, which the supported model
 # lacks, see {eq}`redox-half-cell-membrane-balance` and
-# {eq}`redox-half-cell-membrane-supported`. The difference shrinks as the mesh
-# resolves this layer. The full model needs as many Newton iterations, each
-# costlier by its extra ion. After the step of the voltage, both models settle
-# at the currents of their sweeps.
+# {eq}`redox-half-cell-membrane-supported`. Meshes that resolve this layer
+# give a difference of a few percent near equilibrium. The full model needs as
+# many Newton iterations, each costlier by its extra ion. After the step of the
+# voltage, both models settle at the currents of their sweeps.
 #
 # ## References
 #

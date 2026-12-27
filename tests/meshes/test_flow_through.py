@@ -93,7 +93,26 @@ def test_layers_through_the_felt(model, layers):
     np.testing.assert_allclose(heights, np.linspace(0.0, FELT.thickness, layers + 1))
 
 
+def test_graded_layers(model):
+    """With a grading of 2, the three layers are 1/7, 2/7 and 4/7 of the felt."""
+    meshes.create_ftff_cell(0.5, FELT, 3, grading=2.0)
+    _, coordinates, _ = model.mesh.getNodes()
+    z = coordinates.reshape(-1, 3)[:, 2]
+    heights = np.unique(np.round(z[z <= FELT.thickness + 1e-9], 9))
+    np.testing.assert_allclose(heights, FELT.thickness * np.array([0, 1, 3, 7]) / 7)
+
+
 def test_no_layers(model):
     """The felt needs at least one layer."""
     with pytest.raises(ValueError, match="at least one layer"):
         meshes.create_ftff_cell(0.5, FELT, 0)
+
+
+@pytest.mark.parametrize(
+    ("layers", "grading", "match"),
+    [(4, 0.0, "must be positive"), (None, 2.0, "Only layers")],
+)
+def test_invalid_grading(model, layers, grading, match):
+    """The grading is positive, and only of layers."""
+    with pytest.raises(ValueError, match=match):
+        meshes.create_ftff_cell(0.5, FELT, layers, grading=grading)

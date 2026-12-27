@@ -25,9 +25,11 @@ validation case with migration, every ion transported, and with an excess of sup
 electrolyte. Its `SOLVER` chooses Newton's method with LU, block Gauss-Seidel passes as a field
 split, or that field split as the preconditioner of GMRES. It also steps both
 models in time after a step of the voltage. It writes `ftff_full_model_polarization.pdf`,
-`ftff_full_model_h<size>.csv`, `ftff_full_model_transient.pdf` and
-`ftff_full_model_transient_<model>_h<size>.csv`. Its finer mesh runs on 4 processes:
-`mpirun -n 4 python3 ftff_full_model.py` with `SIZES = PAPER_SIZES`.
+`ftff_full_model_<mesh>.csv`, `ftff_full_model_transient.pdf` and
+`ftff_full_model_transient_<model>_<mesh>.csv`, where `<mesh>` is `h<size>`, followed by
+`_layers<layers>_grading<grading>` for a layered felt. The paper's mesh, layers graded towards
+the membrane, runs on 4 processes: `mpirun -n 4 python3 ftff_full_model.py` with
+`SIZES, LAYERS, GRADING = PAPER_SIZES, PAPER_LAYERS, PAPER_GRADING`.
 
 Figs. 6 and 7 compare RFBniCS with PyBaMM, which the extra `paper-figures` installs:
 
