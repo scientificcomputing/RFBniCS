@@ -150,7 +150,7 @@ from sumfem.symbolic.si import CONCENTRATION, DENSITY, si_factor, to_si
 from rfbnics import meshes, parameters
 from rfbnics.cells import FiniteVolumeHalfCell, HalfCell, HybridFiniteVolumeHalfCell
 from rfbnics.materials import PorousElectrode, RedoxCouple
-from rfbnics.models import ChannelFeltFlow, CreepingChannelFeltFlow
+from rfbnics.models import ChannelFeltFlow
 from rfbnics.operation import potentiostatic
 
 # -
@@ -237,9 +237,8 @@ whether Newton's method condenses its least-squares gradients."""
 
 # ## The flow
 #
-# The flow is steady and independent of the half-cell, so we solve it first:
-# the creeping flow, which is linear, then the full flow from it. The
-# electrolyte enters the inlet against the axis of the felt's thickness, the
+# The flow is steady and independent of the half-cell, so we solve it first.
+# The electrolyte enters the inlet against the axis of the felt's thickness, the
 # other boundaries but the outlet are no-slip walls, and the outlet is free of
 # traction.
 #
@@ -259,7 +258,9 @@ def create_flow(
     electrolyte: parameters.Parameters,
     felt: PorousMedium,
     domain: symbolic.Domain,
-) -> tuple[symbolic.Field, symbolic.Field, symbolic.Parameter, symbolic.Parameter, list, list]:
+) -> tuple[
+    symbolic.Field, symbolic.Field, symbolic.Parameter, symbolic.Parameter, symbolic.System, list
+]:
     """Create the steady flow: Brinkman in the felt, Navier-Stokes in the slots.
 
     Args:
@@ -269,8 +270,7 @@ def create_flow(
 
     Returns:
         The velocity, the pressure, the viscosity and the density of the
-        electrolyte, the creeping and the full flow systems, and their
-        Dirichlet conditions.
+        electrolyte, the flow system, and its Dirichlet conditions.
     """
     inverse_permeability = 1.0 / float(symbolic.value_at_defaults(felt.permeability))
     density = to_si(electrolyte["density"], DENSITY)
@@ -290,20 +290,11 @@ def create_flow(
     porosity, permeability, channels = felt.porosity, felt.permeability, meshes.CHANNELS
     inflow = -speed * ufl.unit_vector(gdim - 1, gdim)
     walls = ("Walls", "CurrentCollector", "Membrane")
-    creeping = CreepingChannelFeltFlow(
-        "creeping_flow", u, p, porosity, permeability, mu, felt.markers, channels
-    )
     flow = ChannelFeltFlow("flow", u, p, porosity, permeability, mu, rho, felt.markers, channels)
-    # The two flows have the same stress, so they share its facet terms
-    facets = creeping.create_hdiv_facets(
-        "flow_facets", 10.0, {"Inlet": inflow, walls: ufl.zero(gdim)}
-    )
-    systems = [
-        symbolic.build_system(model + facets, check_units=True, factorize_equations=True)
-        for model in (creeping, flow)
-    ]
+    facets = flow.create_hdiv_facets("flow_facets", 10.0, {"Inlet": inflow, walls: ufl.zero(gdim)})
+    system = symbolic.build_system(flow + facets, check_units=True, factorize_equations=True)
     bcs = [symbolic.DirichletBC(u, "Inlet", inflow), symbolic.DirichletBC(u, walls, 0.0)]
-    return u, p, mu, rho, systems, bcs
+    return u, p, mu, rho, system, bcs
 
 
 # ## The half-cell
@@ -384,18 +375,15 @@ def create_half_cell(
 
 # ## The solvers
 #
-# We solve the flow and the half-cell either directly, with LU factorizations
-# by MUMPS, or iteratively, with preconditioners that split the unknowns into
-# groups. LU needs no tuning, but on fine meshes its factorizations take most
-# of the runtime and the memory.
+# We solve the half-cell either directly, with LU factorizations by MUMPS, or
+# iteratively, with preconditioners that split the unknowns into groups. LU
+# needs no tuning, but on fine meshes its factorizations take most of the
+# runtime and the memory.
 #
 # Newton's method for the half-cell reuses the LU factorization of each time
 # step's first iteration as the preconditioner of GMRES. With the gradients
 # condensed, MUMPS factorizes the Schur complement of the other unknowns, in
-# the field split `rest`. The full flow starts from the creeping flow, so its
-# first residual is small, and round-off stops its residual above sumfem's
-# default relative tolerance. Newton's method for the flow therefore stops
-# when its step is small relative to the solution:
+# the field split `rest`:
 
 # +
 CELL_LU = {
@@ -412,8 +400,6 @@ CONDENSED_CELL_LU = {
     **{k: v for k, v in CELL_LU.items() if not k.startswith("mat_mumps")},
     "fieldsplit_rest_mat_mumps_icntl_14": 200,
 }
-FLOW_STEP_TOLERANCE = {"snes_stol": 1e-10}
-FLOW_LU = {**FLOW_STEP_TOLERANCE, "mat_mumps_icntl_14": 200}
 # -
 
 # The iterative solver of the half-cell splits its unknowns into two groups:
@@ -458,34 +444,54 @@ CELL_ITERATIVE = {
 }
 # -
 
-# The iterative solver of the flow splits the velocity from the pressure. Its
-# preconditioner is the upper block triangle of the factorization of the
-# Jacobian into the velocity block and the Schur complement of the pressure.
-# The Schur complement takes the inverse of the velocity block's diagonal,
-# which is close to the block itself in the felt, where Darcy's drag
-# dominates. One cycle of BoomerAMG preconditions each block. Newton's method
-# sets the tolerance of each linear solve by the rule of Eisenstat and
-# Walker, which solves accurately only close to the solution:
+# Whatever the solver of the half-cell, an iterative solver solves the flow.
+# Newton's method starts from rest, and sets the tolerance of each linear solve
+# by the rule of Eisenstat and Walker, which solves accurately only close to
+# the solution. The preconditioner splits the velocity from the pressure, and
+# factorizes the Jacobian into the velocity block and the Schur complement of
+# the pressure. The Schur complement takes the inverse of the velocity block's
+# diagonal, which is close to the block itself in the felt, where Darcy's drag
+# dominates. Algebraic multigrid preconditions each block, GAMG the velocity
+# and BoomerAMG the pressure. Round-off stops the residual of Newton's method
+# above sumfem's default relative tolerance, so we loosen it. The fields name
+# their splits:
 
-FLOW_ITERATIVE = {
-    **FLOW_STEP_TOLERANCE,
-    "snes_ksp_ew": True,
-    "ksp_type": "fgmres",
-    "ksp_gmres_restart": 300,
-    "ksp_rtol": 1e-10,
-    "ksp_max_it": 1000,
-    "pc_type": "fieldsplit",
-    "pc_fieldsplit_type": "schur",
-    "pc_fieldsplit_schur_fact_type": "upper",
-    "pc_fieldsplit_schur_precondition": "selfp",
-    "fieldsplit_u_ksp_type": "preonly",
-    "fieldsplit_u_pc_type": "hypre",
-    "fieldsplit_u_pc_hypre_type": "boomeramg",
-    "fieldsplit_p_ksp_type": "preonly",
-    "fieldsplit_p_pc_type": "hypre",
-    "fieldsplit_p_pc_hypre_type": "boomeramg",
-}
 
+# +
+def create_flow_options(u: symbolic.Field, p: symbolic.Field) -> dict:
+    """Create the PETSc options of the flow's solver.
+
+    Args:
+        u: The velocity.
+        p: The pressure.
+
+    Returns:
+        The options.
+    """
+    return {
+        "snes_rtol": 1e-8,
+        "snes_ksp_ew": True,
+        "ksp_type": "fgmres",
+        "ksp_gmres_restart": 200,
+        "ksp_max_it": 2000,
+        "pc_type": "fieldsplit",
+        "pc_fieldsplit_type": "schur",
+        "pc_fieldsplit_schur_fact_type": "full",
+        "pc_fieldsplit_schur_precondition": "selfp",
+        f"fieldsplit_{u.name}_ksp_type": "preonly",
+        f"fieldsplit_{u.name}_pc_type": "gamg",
+        f"fieldsplit_{p.name}_ksp_type": "preonly",
+        f"fieldsplit_{p.name}_pc_type": "hypre",
+        f"fieldsplit_{p.name}_pc_hypre_type": "boomeramg",
+    }
+
+
+# -
+
+# A direct solver works as well: LU options in place of these need no other
+# initial guess, as Newton's first step from rest solves the creeping flow,
+# {py:class}`CreepingChannelFeltFlow <rfbnics.models.CreepingChannelFeltFlow>`.
+#
 # We solve each discretization with LU, and the two without condensation also
 # iteratively. Condensation already sets the field splits of the gradients and
 # the rest:
@@ -538,30 +544,28 @@ def solve_steady_state(
         permeability=1.0 / to_si(felt_data["inverse_permeability"], 1 / syu.m**2) * syu.m**2,
         bruggeman_exponent=math.log(porosity / tortuosity) / math.log(porosity),
     )
-    u, p, mu, rho, flow_systems, flow_bcs = create_flow(data["electrolyte"], felt, domain)
+    u, p, mu, rho, flow, flow_bcs = create_flow(data["electrolyte"], felt, domain)
     cell = create_half_cell(domain, felt, u, mu, rho, discretization)
     conditions = cell.potential_conditions()
     if isinstance(cell, HybridFiniteVolumeHalfCell):
         conditions += cell.inlet_conditions()
     meshed = time.perf_counter()
     disc = discrete.discretize(
-        [*flow_systems, *flow_bcs, cell.model, *conditions],
+        [flow, *flow_bcs, cell.model, *conditions],
         discrete.DomainMaps({domain: marked}),
         max_quadrature_degree=4,
     )
-    iterative = solver == "iterative"
-    for system in flow_systems:
-        solvers.Solver(
-            disc[system],
-            flow_bcs,
-            petsc_options=FLOW_ITERATIVE if iterative else FLOW_LU,
-            field_splits={"u": [u], "p": [p]} if iterative else None,
-        ).solve()
+    solvers.Solver(
+        disc[flow],
+        flow_bcs,
+        petsc_options=create_flow_options(u, p),
+        field_splits={u.name: [u], p.name: [p]},
+    ).solve()
     flowed = time.perf_counter()
     cell.initialize(disc)
     clock = symbolic.Clock(domain, dt=1e-2)
     condensed = DISCRETIZATIONS[discretization][2]
-    if iterative:
+    if solver == "iterative":
         options, splits = CELL_ITERATIVE, create_field_splits(cell)
     else:
         options, splits = (CONDENSED_CELL_LU if condensed else CELL_LU), None

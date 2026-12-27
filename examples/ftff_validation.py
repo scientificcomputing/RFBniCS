@@ -112,31 +112,6 @@ MUMPS = {"mat_mumps_icntl_14": 200}
 """More working space for MUMPS's LU factorization than its estimate, in
 percent, which falls short for the half-cell on these meshes."""
 
-FLOW_SOLVER = {
-    "snes_rtol": 1e-8,
-    "snes_ksp_ew": True,
-    "ksp_type": "fgmres",
-    "ksp_gmres_restart": 200,
-    "ksp_max_it": 2000,
-    "pc_type": "fieldsplit",
-    "pc_fieldsplit_type": "schur",
-    "pc_fieldsplit_schur_fact_type": "full",
-    "pc_fieldsplit_schur_precondition": "selfp",
-    "fieldsplit_velocity_ksp_type": "preonly",
-    "fieldsplit_velocity_pc_type": "gamg",
-    "fieldsplit_pressure_ksp_type": "preonly",
-    "fieldsplit_pressure_pc_type": "hypre",
-    "fieldsplit_pressure_pc_hypre_type": "boomeramg",
-}
-"""Newton's method for the flow, from rest, with Krylov solves whose tolerance
-follows the progress of Newton's method (Eisenstat and Walker). The
-preconditioner eliminates the velocity: algebraic multigrid solves for the
-velocity, and for the pressure's Schur complement, approximated with the
-diagonal of the velocity's block. The drag dominates that block in the felt,
-where the approximation is close. Unlike LU's factors, the preconditioner
-grows with the mesh like the matrix. Round-off stops the residual at a few
-1e-10 of the first, above sumfem's default relative tolerance."""
-
 CELL_SOLVER = {
     "snes_linesearch_type": "bt",
     "snes_max_it": 100,
@@ -219,10 +194,47 @@ def create_flow(
     return u, mu, rho, system, bcs
 
 
+def create_flow_options(velocity: symbolic.Field, pressure: symbolic.Field) -> dict:
+    """Create the PETSc options of Newton's method for the flow.
+
+    Newton's method starts from rest, with Krylov solves whose tolerance
+    follows its progress (Eisenstat and Walker). The preconditioner eliminates
+    the velocity: algebraic multigrid solves for the velocity, and for the
+    pressure's Schur complement, approximated with the diagonal of the
+    velocity's block. The drag dominates that block in the felt, where the
+    approximation is close. Unlike LU's factors, the preconditioner grows with
+    the mesh like the matrix. Round-off stops the residual at a few 1e-10 of
+    the first, above sumfem's default relative tolerance.
+
+    Args:
+        velocity: The velocity, whose name is that of its split.
+        pressure: The pressure, whose name is that of its split.
+
+    Returns:
+        The options.
+    """
+    return {
+        "snes_rtol": 1e-8,
+        "snes_ksp_ew": True,
+        "ksp_type": "fgmres",
+        "ksp_gmres_restart": 200,
+        "ksp_max_it": 2000,
+        "pc_type": "fieldsplit",
+        "pc_fieldsplit_type": "schur",
+        "pc_fieldsplit_schur_fact_type": "full",
+        "pc_fieldsplit_schur_precondition": "selfp",
+        f"fieldsplit_{velocity.name}_ksp_type": "preonly",
+        f"fieldsplit_{velocity.name}_pc_type": "gamg",
+        f"fieldsplit_{pressure.name}_ksp_type": "preonly",
+        f"fieldsplit_{pressure.name}_pc_type": "hypre",
+        f"fieldsplit_{pressure.name}_pc_hypre_type": "boomeramg",
+    }
+
+
 def solve_flow(
     disc: discrete.Discretization, system: symbolic.System, bcs: list[symbolic.DirichletBC]
 ) -> None:
-    """Solve the flow with :data:`FLOW_SOLVER`.
+    """Solve the flow, see :func:`create_flow_options`.
 
     Args:
         disc: The discretization, which holds the flow's unknowns.
@@ -233,8 +245,8 @@ def solve_flow(
     solvers.Solver(
         disc[system],
         bcs,
-        petsc_options=FLOW_SOLVER,
-        field_splits={"velocity": [velocity], "pressure": [pressure]},
+        petsc_options=create_flow_options(velocity, pressure),
+        field_splits={velocity.name: [velocity], pressure.name: [pressure]},
     ).solve()
 
 
