@@ -1275,13 +1275,13 @@ class FiniteVolumeHalfCell(HalfCell):
     the flow carries the ions out, and the model assumes no diffusive flux, as
     the flow dominates there. The collector and the walls carry neither flow
     nor current, so no drift crosses them, and their zero flux is a zero normal
-    derivative. The fit has no condition on the membrane, in a dilute and in a
-    supported electrolyte alike, so that the full model and its limit of excess
-    supporting electrolyte share their fit. A condition from the balance of
-    diffusion and migration at the membrane would ask for the normal derivative
-    of a boundary layer far thinner than the cells, e.g. while the current sets
-    in. The fit has no condition on other boundary facets either, so mark every
-    closed wall.
+    derivative. An ion that does not cross the membrane has no flux there
+    either, so its diffusion balances its migration, the closed boundary of
+    :class:`~sumfem.electrochemistry.FiniteVolumeNernstPlanck`. In an excess of
+    supporting electrolyte, the ions do not migrate, and the balance is a zero
+    normal derivative. The protons of ``proton_flux`` cross the membrane, and
+    their fit has no condition there. The fit has no condition on other
+    boundary facets either, so mark every closed wall.
 
     Args:
         domain: The domain of the cell, of simplices.

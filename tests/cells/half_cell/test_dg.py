@@ -21,27 +21,33 @@ from rfbnics.cells import (
 CURRENT = -50.0
 """A charging current density, in A/m^2."""
 
+STEP = 0.01
+"""The time step, in s, short enough for the layer that the current sets up at
+the membrane."""
+
 OPTIONS = {"snes_atol": 1e-8, "snes_rtol": 1e-12, "snes_stol": 1e-14}
 """Newton's tolerances, tight enough for balances to many digits."""
 
 """The cells of the rectangles: piecewise constants need simplices."""
 
 
-def run_charge(reference, marked, steps, current=CURRENT, **options):
+def run_charge(reference, marked, steps, current=CURRENT, domain=None, **options):
     """Charge a half-cell for some steps from rest.
 
     Args:
         reference: The fixtures of the examples.
         marked: The marked mesh.
-        steps: The number of steps, each of a tenth of a second.
+        steps: The number of steps, each of ``STEP``.
         current: The current density.
+        domain: The domain of the mesh, e.g. of a velocity. By default, a
+            new one.
         options: More arguments of the half-cell.
 
     Returns:
         The cell, its discretization, and its voltage and state of charge
         after each step.
     """
-    domain = Domain.from_mesh("cell", marked.mesh)
+    domain = Domain.from_mesh("cell", marked.mesh) if domain is None else domain
     cell = reference.half_cell(domain, **options)
     if isinstance(cell, RedoxHalfCell):
         conditions = cell.inlet_conditions("Membrane")
@@ -59,7 +65,7 @@ def run_charge(reference, marked, steps, current=CURRENT, **options):
         disc,
         cell.model,
         conditions,
-        clock=Clock(domain, dt=0.1),
+        clock=Clock(domain, dt=STEP),
         scheme=BDF(1),
         petsc_options=OPTIONS,
     )
@@ -107,10 +113,9 @@ def fit_markers(cell, ion: str) -> set[int]:
     return ids
 
 
-def test_the_fit_has_no_condition_on_the_membrane(reference):
-    """The fit of every gradient takes no normal derivative on the walls, and
-    no condition on the membrane, in a dilute and in a supported electrolyte
-    alike, so that the two share their fit."""
+def test_the_membrane_closes_the_fit(reference):
+    """The fits of V2 and H include the walls; V2's includes the membrane,
+    which the protons H cross, so H's does not."""
     domain = Domain("cell", "tetrahedron")
     membrane = set(domain.marker_ids(["Membrane"], "facet"))
     walls = set(domain.marker_ids(["Walls"], "facet"))
@@ -128,7 +133,8 @@ def test_the_fit_has_no_condition_on_the_membrane(reference):
     for cell in (supported, dilute):
         for ion in ("V2", "H"):
             assert walls <= fit_markers(cell, ion)
-            assert not membrane & fit_markers(cell, ion)
+        assert membrane <= fit_markers(cell, "V2")
+        assert not membrane & fit_markers(cell, "H")
 
 
 def test_the_options_of_discontinuous_concentrations(reference):
@@ -259,7 +265,8 @@ def test_a_closed_discontinuous_cell_conserves_vanadium(reference, cls):
     """Without flow or inlet, the reaction turns as much V3+ into V2+ as the
     charge passed over Faraday's constant."""
     marked = reference.rectangle(cell_type="triangle")
-    cell, disc, _ = run_charge(reference, marked, steps=2, cls=cls)
+    steps = 2
+    cell, disc, _ = run_charge(reference, marked, steps=steps, cls=cls)
     domain = cell.phi_s.domain
     porosity = cell.electrode.porosity
     amount = {
@@ -270,7 +277,7 @@ def test_a_closed_discontinuous_cell_conserves_vanadium(reference, cls):
     volume = disc.assemble_scalar(porosity * domain.dx())
     membrane = disc.assemble_scalar(1.0 * domain.ds("Membrane"))
     F = float(disc.value(cell.electrolyte.F))
-    passed = -CURRENT * membrane * 0.2 / F
+    passed = -CURRENT * membrane * steps * STEP / F
     made = amount["V2"] - reservoir["V2"] * volume
     total = amount["V2"] + amount["V3"] - (reservoir["V2"] + reservoir["V3"]) * volume
     assert made == pytest.approx(passed, rel=1e-8)
@@ -292,6 +299,7 @@ def test_a_uniform_state_stays_uniform_in_a_flow_with_divergence(reference, cls)
         marked,
         steps=2,
         current=0.0,
+        domain=domain,
         velocity=velocity,
         mass_transfer=FiberCorrelation(),
         outlet=("Outlet",),
